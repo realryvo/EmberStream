@@ -7,6 +7,8 @@ pub enum Phase {
     Loading,
     Setup,
     Main,
+    Choose,
+    Edit,
 }
 
 const LAST_STEP: usize = 6;
@@ -104,7 +106,7 @@ impl App {
     }
 
     pub(super) fn enter_main(&mut self, ctx: &egui::Context) {
-        self.phase = Phase::Main;
+        self.phase = Phase::Choose;
         self.music = None;
         self.dock = 0;
         self.tab = 0;

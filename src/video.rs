@@ -28,6 +28,8 @@ pub struct VideoShared {
     pub errors: HashMap<u64, String>,
     pub ffmpeg: Option<PathBuf>,
     pub render_ms: f32,
+    /// Nothing is captured while the start screen or editor is showing.
+    pub paused: bool,
 }
 
 pub type Video = Arc<Mutex<VideoShared>>;
@@ -163,7 +165,7 @@ fn spawn_capture(path: &std::path::Path, src: &Source, fps: u32, method: usize, 
     Ok(Capture { child, latest, error, delivered, _sound: sound })
 }
 
-fn load_font() -> Option<FontVec> {
+pub fn load_font() -> Option<FontVec> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     ["segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf", "tahoma.ttf"]
         .iter()
@@ -171,7 +173,7 @@ fn load_font() -> Option<FontVec> {
 }
 
 /// Render centered text, shrinking it to fit the box.
-fn render_text(font: &FontVec, text: &str, color: [u8; 3], w: u32, h: u32) -> Frame {
+pub fn render_text(font: &FontVec, text: &str, color: [u8; 3], w: u32, h: u32) -> Frame {
     let measure = |px: f32| -> f32 {
         let f = font.as_scaled(PxScale::from(px));
         text.chars().map(|c| f.h_advance(f.glyph_id(c))).sum()
@@ -325,6 +327,13 @@ pub fn start(config: Arc<Mutex<Config>>) -> Video {
                     fade = last.map(|f| (f, None, Instant::now()));
                 }
                 scene_index = active;
+            }
+            if shared.lock().unwrap().paused {
+                // Dropping the slots releases the webcam and stops video files.
+                slots.clear();
+                std::thread::sleep(Duration::from_millis(100));
+                next = Instant::now();
+                continue;
             }
             let started = Instant::now();
 

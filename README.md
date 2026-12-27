@@ -45,6 +45,18 @@ Click it for late frames, bitrate and the upload queue.
 - **Upload is struggling:** lower the video bitrate.
 - **PC is struggling:** lower the resolution or frame rate.
 
+## Edit videos
+The app opens on a choice: **Record / Live stream** or **Edit videos**.
+1. Press **Import** (or drag files in). Videos and photos are added to the timeline.
+2. Drag a clip to reorder it, drag its edges to trim, press **S** to split at the red playhead.
+3. Select a clip to set speed, volume, crossfade and fades, a color filter, brightness,
+   contrast, saturation, rotation and a title.
+4. Under **Project** choose the size (including vertical 9:16), frame rate and music.
+5. **Space** plays. **Ctrl+Z** and **Ctrl+Y** undo and redo. **Export** saves an MP4.
+
+The project is saved automatically. There is one video track: no layered tracks,
+keyframes or green screen yet.
+
 ## Play a video file
 In the dock choose **Add > Video file** and pick a file (or drag one onto the window while
 the source is selected). Set **Loop**, **Restart** and **Volume** on the right. It plays
@@ -150,6 +162,8 @@ The exe appears in `target\release\`.
 | `src/health.rs` | Stream health history |
 | `src/update.rs` | Automatic updates |
 | `src/media.rs` | Sound of video files |
+| `src/project.rs` | Editor engine: timeline, preview, export |
+| `src/editor.rs` | Start screen and editor UI |
 | `src/output.rs` | Streaming and recording |
 | `src/ffmpeg.rs` | Finding and downloading FFmpeg |
 | `src/config.rs` | Saved settings |

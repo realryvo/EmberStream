@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 48_000;
-type Queue = Arc<Mutex<VecDeque<[f32; 2]>>>;
+pub type Queue = Arc<Mutex<VecDeque<[f32; 2]>>>;
 
 #[derive(Default)]
 pub struct AudioShared {
@@ -125,7 +125,7 @@ fn open(host: &cpal::Host, name: &str, loopback: bool, queue: Queue) -> Result<c
 }
 
 /// Play a 48 kHz queue on the default speakers.
-fn open_monitor(host: &cpal::Host, queue: Queue) -> Option<cpal::Stream> {
+pub fn open_monitor(host: &cpal::Host, queue: Queue) -> Option<cpal::Stream> {
     let device = host.default_output_device()?;
     let supported = device.default_output_config().ok()?;
     let format = supported.sample_format();

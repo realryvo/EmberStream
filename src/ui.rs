@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 /// Endpoints that are ready to stream to, and anything worth telling the user.
 type Prepared = (Vec<Endpoint>, Vec<String>);
 
+#[path = "editor.rs"]
+mod editor;
 #[path = "setup.rs"]
 mod setup;
 use setup::Phase;
@@ -59,6 +61,7 @@ pub struct App {
     detected: Option<&'static str>,
     history: History,
     show_health: bool,
+    editor: Option<editor::Editor>,
     updater: update::Updater,
     /// True on the first start after installing an update.
     just_updated: bool,
@@ -129,6 +132,7 @@ impl App {
             detected: None,
             history: History::default(),
             show_health: false,
+            editor: None,
             updater: update::start(),
             just_updated: std::env::args().any(|a| a == "--updated"),
             installing: None,
@@ -368,6 +372,10 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new("EmberStream").size(16.0).strong());
+                    let idle = self.stream.is_none() && self.record.is_none() && self.preparing.is_none();
+                    if ui.add_enabled(idle, egui::Button::new("Home")).on_disabled_hover_text("Stop streaming and recording first").clicked() {
+                        self.phase = Phase::Choose;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (icon, label, fill) = match (&self.stream, &self.preparing) {
                             (Some(s), _) if s.encoder.is_stopping() => (Icon::None, "Stopping…".into(), RED),
@@ -1334,6 +1342,21 @@ impl eframe::App for App {
             win::round_corners("EmberStream");
         }
         theme::wallpaper(ctx);
+        let away = matches!(self.phase, Phase::Choose | Phase::Edit);
+        self.video.lock().unwrap().paused = away;
+        if away {
+            if self.phase == Phase::Choose {
+                self.chooser(ctx);
+            } else {
+                self.edit(ctx, &c);
+            }
+            // Same as the end of a normal frame.
+            resize_edges(ctx);
+            self.save(&c);
+            *self.config.lock().unwrap() = c;
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
         if self.phase != Phase::Main {
             if self.phase == Phase::Loading {
                 self.loading(ctx, &c);
