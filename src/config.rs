@@ -156,6 +156,8 @@ pub struct Config {
     pub fade_ms: u32,
     pub app_audio: Vec<AppAudio>,
     pub auto_encoder: bool,
+    /// Play video files on your own speakers too.
+    pub monitor_video: bool,
     pub mic_filter: MicFilter,
     pub setup_done: bool,
 }
@@ -202,6 +204,7 @@ impl Default for Config {
             fade_ms: 300,
             app_audio: vec![],
             auto_encoder: true,
+            monitor_video: true,
             mic_filter: MicFilter::default(),
             setup_done: false,
         }

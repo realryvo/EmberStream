@@ -1110,6 +1110,13 @@ impl App {
             c.app_audio.remove(i);
         }
         let active = c.active;
+        if c.scenes[active].sources.iter().any(|s| s.visible && matches!(s.kind, Kind::Video { .. })) {
+            ui.horizontal(|ui| {
+                ui.add_space(66.0);
+                theme::toggle(ui, &mut c.monitor_video);
+                ui.label(RichText::new("Hear videos on my speakers").size(12.0));
+            });
+        }
         for s in c.scenes[active].sources.iter_mut().filter(|s| s.visible && matches!(s.kind, Kind::Video { .. })) {
             let level = live.get(&s.id).map_or(0.0, |l| l.0);
             ui.horizontal(|ui| {

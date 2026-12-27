@@ -49,7 +49,8 @@ Click it for late frames, bitrate and the upload queue.
 In the dock choose **Add > Video file** and pick a file (or drag one onto the window while
 the source is selected). Set **Loop**, **Restart** and **Volume** on the right. It plays
 whenever it is visible in the current scene, and starts over when you switch back to it.
-Your viewers hear it, but you do not hear it on your own speakers.
+You hear it too; turn off
+**Hear videos on my speakers** on the Audio page if you only want viewers to hear it.
 
 ## Automatic updates
 Copies downloaded from the GitHub **Releases** page update themselves. At launch a new

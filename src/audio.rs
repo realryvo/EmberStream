@@ -124,6 +124,82 @@ fn open(host: &cpal::Host, name: &str, loopback: bool, queue: Queue) -> Result<c
     Ok(stream)
 }
 
+/// Play a 48 kHz queue on the default speakers.
+fn open_monitor(host: &cpal::Host, queue: Queue) -> Option<cpal::Stream> {
+    let device = host.default_output_device()?;
+    let supported = device.default_output_config().ok()?;
+    let format = supported.sample_format();
+    let cfg: cpal::StreamConfig = supported.into();
+    let channels = cfg.channels.max(1) as usize;
+    let mut player = Player { step: RATE as f64 / cfg.sample_rate.0 as f64, pos: 1.0, prev: [0.0; 2], next: [0.0; 2], primed: false };
+    let err = |_e: cpal::StreamError| {};
+    macro_rules! build {
+        ($t:ty, $conv:expr) => {
+            device.build_output_stream(
+                &cfg,
+                move |out: &mut [$t], _: &_| {
+                    let mut q = queue.lock().unwrap();
+                    for frame in out.chunks_mut(channels) {
+                        let s = player.next(&mut q);
+                        for (c, slot) in frame.iter_mut().enumerate() {
+                            let v = match (channels, c) {
+                                (1, _) => (s[0] + s[1]) * 0.5,
+                                (_, 0 | 1) => s[c],
+                                _ => 0.0,
+                            };
+                            *slot = $conv(v.clamp(-1.0, 1.0));
+                        }
+                    }
+                },
+                err,
+                None,
+            )
+        };
+    }
+    let stream = match format {
+        cpal::SampleFormat::F32 => build!(f32, |v: f32| v),
+        cpal::SampleFormat::I16 => build!(i16, |v: f32| (v * 32767.0) as i16),
+        cpal::SampleFormat::U16 => build!(u16, |v: f32| (v * 32767.0 + 32768.0) as u16),
+        cpal::SampleFormat::I32 => build!(i32, |v: f32| (v as f64 * 2147483647.0) as i32),
+        _ => return None,
+    }
+    .ok()?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+/// Turns the 48 kHz queue into the speakers' sample rate.
+struct Player {
+    step: f64,
+    pos: f64,
+    prev: [f32; 2],
+    next: [f32; 2],
+    primed: bool,
+}
+
+impl Player {
+    fn next(&mut self, q: &mut VecDeque<[f32; 2]>) -> [f32; 2] {
+        // Wait for 50 ms of sound before starting, so it does not crackle.
+        if !self.primed {
+            if q.len() < 2_400 {
+                return [0.0; 2];
+            }
+            self.primed = true;
+        }
+        while self.pos >= 1.0 {
+            let Some(s) = q.pop_front() else {
+                self.primed = false;
+                return [0.0; 2];
+            };
+            (self.prev, self.next) = (self.next, s);
+            self.pos -= 1.0;
+        }
+        let t = self.pos as f32;
+        self.pos += self.step;
+        [0, 1].map(|c| self.prev[c] + (self.next[c] - self.prev[c]) * t)
+    }
+}
+
 pub fn start(config: Arc<Mutex<Config>>) -> Audio {
     let audio: Audio = Arc::default();
     let shared = audio.clone();
@@ -149,16 +225,21 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
         let mut cleaner = Cleaner::new();
         let cleaned: Queue = Queue::default();
         let mut video_levels: HashMap<u64, f32> = HashMap::new();
+        let speakers: Queue = Queue::default();
+        let mut monitor: Option<cpal::Stream> = None;
+        let mut monitor_tried = false;
+        // Whether desktop capture records the same device the videos play on.
+        let mut desktop_hears_speakers = false;
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let (channels, wanted, filter, videos) = {
+            let (channels, wanted, filter, videos, listen) = {
                 let c = config.lock().unwrap();
                 let videos: HashMap<u64, f32> = c.scenes[c.active]
                     .sources
                     .iter()
                     .map(|s| (s.id, if s.muted { 0.0 } else { s.volume }))
                     .collect();
-                ([c.desktop.clone(), c.mic.clone()], c.app_audio.clone(), c.mic_filter.clone(), videos)
+                ([c.desktop.clone(), c.mic.clone()], c.app_audio.clone(), c.mic_filter.clone(), videos, c.monitor_video)
             };
             apps.retain(|id, _| wanted.iter().any(|w| w.id == *id));
             for w in &wanted {
@@ -168,9 +249,26 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
                     channel
                 });
             }
+            let playing = media::playing();
+            if listen && !playing.is_empty() {
+                if !monitor_tried {
+                    monitor_tried = true;
+                    speakers.lock().unwrap().clear();
+                    monitor = open_monitor(&host, speakers.clone());
+                    let default = host.default_output_device().and_then(|d| d.name().ok());
+                    desktop_hears_speakers = channels[0].device.is_empty() || Some(&channels[0].device) == default.as_ref();
+                }
+            } else {
+                monitor = None;
+                monitor_tried = false;
+            }
+            // Desktop capture already picks up what the speakers play: do not add it twice.
+            let through_desktop = monitor.is_some() && desktop_hears_speakers && streams[0].is_some() && !channels[0].muted;
             for i in 0..2 {
                 if opened[i].as_ref() != Some(&channels[i].device) {
                     opened[i] = Some(channels[i].device.clone());
+                    // The desktop device changed, so look at the speakers again.
+                    monitor_tried = false;
                     streams[i] = None;
                     queues[i].lock().unwrap().clear();
                     if i == 1 {
@@ -230,21 +328,31 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
                 drop(q);
                 app.level = peak.max(app.level * 0.92);
             }
-            let playing = media::playing();
+            let mut heard = vec![[0.0f32; 2]; n];
             video_levels.retain(|id, _| playing.iter().any(|p| p.0 == *id));
             for (id, queue) in &playing {
                 let gain = videos.get(id).copied().unwrap_or(0.0);
                 let mut peak = 0.0f32;
                 let mut q = queue.lock().unwrap();
-                for m in mix.iter_mut() {
+                for (m, h) in mix.iter_mut().zip(&mut heard) {
                     let Some(s) = q.pop_front() else { break };
                     for c in 0..2 {
-                        m[c] += s[c] * gain;
+                        h[c] += s[c] * gain;
+                        if !through_desktop {
+                            m[c] += s[c] * gain;
+                        }
                         peak = peak.max((s[c] * gain).abs());
                     }
                 }
                 let level = video_levels.entry(*id).or_default();
                 *level = peak.max(*level * 0.92);
+            }
+            if monitor.is_some() {
+                let mut q = speakers.lock().unwrap();
+                q.extend(heard);
+                while q.len() > (RATE / 4) as usize {
+                    q.pop_front();
+                }
             }
             let mut bytes = Vec::with_capacity(n * 4);
             for s in mix.iter().flatten() {
@@ -262,4 +370,19 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
         }
     });
     audio
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_resamples_to_the_speaker_rate() {
+        let mut player = Player { step: 48_000.0 / 44_100.0, pos: 1.0, prev: [0.0; 2], next: [0.0; 2], primed: false };
+        let mut q: VecDeque<[f32; 2]> = std::iter::repeat([0.5; 2]).take(48_000).collect();
+        let out: Vec<[f32; 2]> = (0..44_000).map(|_| player.next(&mut q)).collect();
+        assert!(out[100..].iter().all(|s| (s[0] - 0.5).abs() < 1e-4));
+        // 44,000 speaker samples use about 47,891 of the source's.
+        assert!((q.len() as i64 - 109).abs() < 5, "{}", q.len());
+    }
 }
