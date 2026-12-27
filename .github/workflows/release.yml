@@ -1,6 +1,8 @@
-# Push a tag such as v0.5.1 and GitHub builds the app and publishes the update.
+# Publishes the version in Cargo.toml. Start it from the Actions tab
+# ("Run workflow"), or push a matching tag such as v0.5.0.
 name: release
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 permissions:
@@ -10,9 +12,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches Cargo.toml
+      - name: Read the version
         shell: bash
-        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: |
+          version="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml ($version)"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - run: cargo test --release
       - run: cargo build --release
       - name: Publish
@@ -22,4 +29,4 @@ jobs:
         run: |
           cp target/release/emberstream.exe EmberStream.exe
           sha256sum EmberStream.exe > EmberStream.exe.sha256
-          gh release create "$GITHUB_REF_NAME" EmberStream.exe EmberStream.exe.sha256 --generate-notes
+          gh release create "$VERSION" EmberStream.exe EmberStream.exe.sha256 --target "$GITHUB_SHA" --title "EmberStream $VERSION" --generate-notes

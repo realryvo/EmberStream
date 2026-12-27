@@ -54,8 +54,8 @@ to, such as Desktop or Documents, not Program Files.
 
 ### Publishing an update
 1. Raise `version` in `Cargo.toml`, and run a build so `Cargo.lock` matches.
-2. Commit, then push a matching tag: `git tag v0.5.1 && git push origin main v0.5.1`.
-3. GitHub Actions builds the exe and publishes the release (see the **Actions** tab).
+2. Commit and push to `main`.
+3. On GitHub open **Actions > release > Run workflow**. It builds the exe and publishes the release.
 
 The repository must be **public**, or other PCs cannot download the update.
 
