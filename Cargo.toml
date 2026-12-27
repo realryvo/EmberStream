@@ -1,0 +1,30 @@
+[package]
+name = "emberstream"
+version = "0.5.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+ab_glyph = "0.2"
+cpal = "0.15"
+ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
+  "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security",
+  "Win32_Security_Cryptography", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Dwm", "Win32_UI_Shell" ] }
+nnnoiseless = { version = "0.5.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[target."cfg(windows)".dependencies]
+wasapi = "0.28.0"

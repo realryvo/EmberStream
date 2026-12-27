@@ -1,1 +1,148 @@
 # EmberStream
+
+A small OBS-style streaming, multistreaming and recording app for Windows 10/11 (64-bit), written in Rust.
+
+## Run it
+1. Extract the whole zip to a folder (for example `C:\EmberStream`).
+2. Double-click `EmberStream.exe`. If Windows SmartScreen appears (the app is not
+   code-signed), click **More info > Run anyway**.
+3. In the setup assistant (or the toolbar), click **Install FFmpeg** at the top and wait for
+   "FFmpeg installed" (about a 200 MB download). FFmpeg does the capture and encoding.
+
+## First launch
+A loading window appears, then a setup assistant walks you through FFmpeg, your
+screen, sound, platforms and quality, with music that you can switch off. **Skip setup**
+jumps straight to the app, and **Settings > Run setup again** brings it back.
+
+## Set up your picture
+4. Your main screen is already added to the **Main** scene.
+5. The dock at the bottom has **Sources** (live cards), **Audio** and **Add** pages.
+   Open **Add** to add a screen, window, webcam, image, text or color block.
+   Click a card to edit it in the **Source** tab on the right; its switch shows or hides it.
+6. Drag a source in the preview to move it. Drag the blue dot to resize
+   (hold Shift to stretch freely). **Corner** puts a webcam bottom right.
+7. **Forward / Back** change which source is in front.
+
+## Set up sound
+8. On the dock's **Audio** page, leave both on **Default**, or pick your speakers/headset
+   (Desktop) and your microphone (Mic). Talk and check the meter moves.
+
+## Capture one app's sound (game, Spotify, Discord)
+Open the app first. In the dock choose **Add**, then click its **App audio** card. It
+appears on the **Audio** page with its own volume, mute and meter. Desktop audio already
+contains every app, so click **Mute desktop** to avoid hearing it twice. Your viewers
+then hear only the apps you added, plus your mic. Needs Windows 10 version 2004 or newer.
+
+## Clean up your mic
+On the **Audio** page, under Mic, **Noise suppression** (on by default) removes fan hiss and
+much of the keyboard noise. Turn on **Noise gate** to silence the mic when you are not
+talking: raise the dB slider until typing no longer moves the mic meter, but speech does.
+
+## Encoder and stream health
+**Settings > Encoder > Auto** tests your graphics card (NVIDIA, AMD, Intel) and uses it,
+falling back to the CPU. While streaming or recording, the bottom bar shows a live graph.
+Click it for late frames, bitrate and the upload queue.
+- **Upload is struggling:** lower the video bitrate.
+- **PC is struggling:** lower the resolution or frame rate.
+
+## Automatic updates
+Copies downloaded from the GitHub **Releases** page update themselves. At launch a new
+version is downloaded and installed on the loading screen. If the app is already open, an
+**Update ready** button appears: click it and the app restarts into the new version.
+It never installs while you are live or recording. Keep the exe in a folder you can write
+to, such as Desktop or Documents, not Program Files.
+
+### Publishing an update
+1. Raise `version` in `Cargo.toml`, and run a build so `Cargo.lock` matches.
+2. Commit, then push a matching tag: `git tag v0.5.1 && git push origin main v0.5.1`.
+3. GitHub Actions builds the exe and publishes the release (see the **Actions** tab).
+
+The repository must be **public**, or other PCs cannot download the update.
+
+## Test with a recording first
+9. Click **Record**, talk and play a sound for 10 seconds, then click **Stop**.
+10. Open your Videos folder and play the `.mkv` (VLC plays it).
+
+## Connect Twitch (one time, about 3 minutes)
+Signing in needs a free "app ID" that belongs to you.
+1. Turn on two-factor authentication on your Twitch account.
+2. Open https://dev.twitch.tv/console/apps and click **Register Your Application**.
+3. Name: anything unique. OAuth Redirect URL: `http://localhost`.
+   Category: **Broadcaster Suite**. Client Type: **Public**.
+4. Copy the **Client ID** into EmberStream > **Settings** > Twitch Client ID.
+5. Open the **Stream to** tab, click **Sign in with Twitch**, and enter the code shown.
+
+## Connect YouTube (one time, about 10 minutes)
+1. Open https://console.cloud.google.com and create a project.
+2. Search for **YouTube Data API v3** and click **Enable**.
+3. Open **Google Auth Platform**. Fill in the app name and your email, choose
+   **External**, and under **Audience** add your Google account as a test user.
+4. Under **Clients**, create a client of type **Desktop app**. Copy the Client ID and
+   secret straight away into EmberStream > **Settings**.
+5. In the **Stream to** tab, click **Sign in with YouTube** and allow access.
+   Google warns that the app is unverified; it is your own app, so continue.
+6. Your channel must have live streaming enabled (youtube.com/features). The first
+   activation can take 24 hours.
+
+While the Google project is in **Testing**, the sign-in expires every 7 days. Choosing
+**Publish app** under Audience removes that limit.
+
+If you would rather not do this, skip both and use **or paste a stream key**.
+
+## Go live
+1. **Details** tab: set the title. YouTube also gets the description, visibility and
+   "made for kids". Twitch also gets the category and tags (Twitch has no description).
+2. **Stream to** tab: switch on every platform you want. Kick and Custom need the
+   server URL and stream key from their dashboard.
+3. Click **Go Live**. The bottom bar shows each platform: **sending**, **reconnecting**
+   or **failed** (hover for the reason). **Sending** means data is going out; check the
+   platform's dashboard to confirm you are live.
+4. Change the title mid-stream with **Update details now**.
+5. Switch scenes with a click or keys **1-9**. Click **End** when done.
+
+**Multistreaming:** the video is encoded once, but upload adds up: 3 platforms at
+4500 kbps need about 17 Mbps. Check each platform's simulcasting rules (Twitch has its own).
+
+## Good settings
+| Upload speed | Resolution / FPS | Video bitrate |
+|---|---|---|
+| 5 Mbps | 1280x720 / 30 | 3000 kbps |
+| 8 Mbps | 1280x720 / 60 | 4500 kbps |
+| 10+ Mbps | 1920x1080 / 60 | 6000 kbps |
+
+Start at 720p30. This version mixes video on the CPU, so 1080p60 needs a fast PC.
+
+## Troubleshooting
+- **"falling behind!"**: lower the resolution or FPS, or switch Encoder to your GPU
+  (NVENC, AMD, QuickSync). The GPU encoders need recent drivers.
+- **A platform shows failed**: check its key and server URL, then hover its name
+  at the bottom for the reason.
+- **Black window capture**: use Screen capture and run the game in borderless
+  windowed mode.
+- **Mouse cursor flickers**: this happens only if the app falls back to the old capture
+  method. Update Windows, and delete `%APPDATA%\EmberStream\ffmpeg.exe` then click
+  **Install FFmpeg** again.
+- **Hall-of-mirrors preview**: you're capturing the screen EmberStream is on. Normal.
+- Settings, typed stream keys and the Google secret are in
+  `%APPDATA%\EmberStream\config.json` (plain text, so don't share that file). Sign-in
+  tokens are in `accounts.dat`, encrypted for your Windows account.
+
+## Build from source
+Install Rust from https://rustup.rs, then in this folder run `cargo build --release`.
+The exe appears in `target\release\`.
+
+| File | What it does |
+|---|---|
+| `src/ui.rs` | Interface |
+| `src/theme.rs` | Look and controls |
+| `src/accounts.rs` | Twitch and YouTube sign-in |
+| `src/video.rs` | Sources and compositor |
+| `src/audio.rs` | Audio capture and mixer |
+| `src/appaudio.rs` | Per-application audio |
+| `src/denoise.rs` | Mic noise suppression and gate |
+| `src/health.rs` | Stream health history |
+| `src/update.rs` | Automatic updates |
+| `src/output.rs` | Streaming and recording |
+| `src/ffmpeg.rs` | Finding and downloading FFmpeg |
+| `src/config.rs` | Saved settings |
+| `src/win.rs` | Windows calls |

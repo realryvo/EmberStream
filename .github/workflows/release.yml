@@ -1,0 +1,25 @@
+# Push a tag such as v0.5.1 and GitHub builds the app and publishes the update.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/emberstream.exe EmberStream.exe
+          sha256sum EmberStream.exe > EmberStream.exe.sha256
+          gh release create "$GITHUB_REF_NAME" EmberStream.exe EmberStream.exe.sha256 --generate-notes

@@ -1,0 +1,30 @@
+#![windows_subsystem = "windows"]
+mod accounts;
+mod appaudio;
+mod audio;
+mod config;
+mod denoise;
+mod ffmpeg;
+mod health;
+mod music;
+mod output;
+mod theme;
+mod ui;
+mod update;
+mod video;
+mod win;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            // Starts as a small loading window, then grows.
+            .with_inner_size([340.0, 420.0])
+            .with_title("EmberStream")
+            .with_decorations(false),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native("EmberStream", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))
+}
