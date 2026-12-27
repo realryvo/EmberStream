@@ -9,6 +9,8 @@ pub enum Kind {
     Image { path: String },
     Text { text: String, color: [u8; 3] },
     Color { color: [u8; 3] },
+    /// `take` goes up to play the file from the start again.
+    Video { path: String, looping: bool, take: u32 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -22,6 +24,15 @@ pub struct Source {
     pub h: u32,
     pub visible: bool,
     pub opacity: f32,
+    /// Sound of a video file.
+    #[serde(default = "full_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+fn full_volume() -> f32 {
+    1.0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -160,8 +171,8 @@ impl Default for Config {
                 Scene {
                     name: "Be Right Back".into(),
                     sources: vec![
-                        Source { id: 1, name: "Background".into(), kind: Kind::Color { color: [22, 18, 34] }, x: 0, y: 0, w: 1280, h: 720, visible: true, opacity: 1.0 },
-                        Source { id: 2, name: "BRB text".into(), kind: Kind::Text { text: "Be right back".into(), color: [255, 255, 255] }, x: 290, y: 310, w: 700, h: 100, visible: true, opacity: 1.0 },
+                        Source { id: 1, name: "Background".into(), kind: Kind::Color { color: [22, 18, 34] }, x: 0, y: 0, w: 1280, h: 720, visible: true, opacity: 1.0, volume: 1.0, muted: false },
+                        Source { id: 2, name: "BRB text".into(), kind: Kind::Text { text: "Be right back".into(), color: [255, 255, 255] }, x: 290, y: 310, w: 700, h: 100, visible: true, opacity: 1.0, volume: 1.0, muted: false },
                     ],
                 },
             ],

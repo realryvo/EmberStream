@@ -45,6 +45,12 @@ Click it for late frames, bitrate and the upload queue.
 - **Upload is struggling:** lower the video bitrate.
 - **PC is struggling:** lower the resolution or frame rate.
 
+## Play a video file
+In the dock choose **Add > Video file** and pick a file (or drag one onto the window while
+the source is selected). Set **Loop**, **Restart** and **Volume** on the right. It plays
+whenever it is visible in the current scene, and starts over when you switch back to it.
+Your viewers hear it, but you do not hear it on your own speakers.
+
 ## Automatic updates
 Copies downloaded from the GitHub **Releases** page update themselves. At launch a new
 version is downloaded and installed on the loading screen. If the app is already open, an
@@ -142,6 +148,7 @@ The exe appears in `target\release\`.
 | `src/denoise.rs` | Mic noise suppression and gate |
 | `src/health.rs` | Stream health history |
 | `src/update.rs` | Automatic updates |
+| `src/media.rs` | Sound of video files |
 | `src/output.rs` | Streaming and recording |
 | `src/ffmpeg.rs` | Finding and downloading FFmpeg |
 | `src/config.rs` | Saved settings |

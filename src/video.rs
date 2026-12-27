@@ -1,7 +1,7 @@
 //! Source capture and the software compositor. Because frames are mixed here (not inside
 //! FFmpeg), scenes can be switched and sources moved while live without dropping the stream.
 use crate::config::{Config, Kind, Source};
-use crate::{ffmpeg, win};
+use crate::{ffmpeg, media, win};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::io::Read;
@@ -37,6 +37,8 @@ struct Capture {
     latest: Arc<Mutex<Option<Arc<Frame>>>>,
     error: Arc<Mutex<String>>,
     delivered: Arc<AtomicBool>,
+    /// Kept alive while a video file plays.
+    _sound: Option<media::Sound>,
 }
 
 impl Drop for Capture {
@@ -52,7 +54,7 @@ fn methods(kind: &Kind) -> usize {
     match kind {
         Kind::Display { .. } => 3,
         Kind::Window { .. } => 2,
-        Kind::Webcam { .. } => 1,
+        Kind::Webcam { .. } | Kind::Video { .. } => 1,
         _ => 0,
     }
 }
@@ -94,16 +96,49 @@ fn input_args(src: &Source, fps: u32, method: usize) -> Result<Vec<String>, Stri
         Kind::Webcam { device } => {
             s(&["-f", "dshow", "-rtbufsize", "128M", "-i", &format!("video={device}"), "-vf", &scale])
         }
+        Kind::Video { path, looping, .. } => {
+            let mut a = s(&["-re"]);
+            if *looping {
+                a.extend(s(&["-stream_loop", "-1"]));
+            }
+            a.extend(s(&["-i", path, "-map", "0:v:0", "-vf", &format!(
+                "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=bgra"
+            )]));
+            a
+        }
         _ => return Err("not a capture source".into()),
     })
 }
 
+/// Whether FFmpeg finds a sound track in the file.
+fn has_sound(ffmpeg_path: &std::path::Path, file: &str) -> bool {
+    ffmpeg::command(ffmpeg_path)
+        .args(["-hide_banner", "-i", file])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stderr).lines().any(|l| l.trim_start().starts_with("Stream #") && l.contains("Audio:")))
+}
+
 fn spawn_capture(path: &std::path::Path, src: &Source, fps: u32, method: usize, previous: Option<Arc<Frame>>) -> Result<Capture, String> {
     let (w, h) = (src.w, src.h);
+    let mut sound = None;
+    // Arguments for a second output: the file's sound, sent to the mixer.
+    let mut audio: Vec<String> = Vec::new();
+    if let Kind::Video { path: file, .. } = &src.kind {
+        if !std::path::Path::new(file).is_file() {
+            return Err("choose a video file that exists".into());
+        }
+        if has_sound(path, file) {
+            let (handle, address) = media::listen(src.id).map_err(|e| format!("video sound: {e}"))?;
+            sound = Some(handle);
+            audio = ["-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", &address].map(String::from).to_vec();
+        }
+    }
     let mut child = ffmpeg::command(path)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-probesize", "10M"])
         .args(input_args(src, fps, method)?)
         .args(["-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
+        .args(audio)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,7 +160,7 @@ fn spawn_capture(path: &std::path::Path, src: &Source, fps: u32, method: usize, 
         *l2.lock().unwrap() = Some(Arc::new(Frame { w, h, data }));
         d2.store(true, Ordering::Relaxed);
     });
-    Ok(Capture { child, latest, error, delivered })
+    Ok(Capture { child, latest, error, delivered, _sound: sound })
 }
 
 fn load_font() -> Option<FontVec> {
@@ -277,7 +312,7 @@ pub fn start(config: Arc<Mutex<Config>>) -> Video {
         let mut next = Instant::now();
         let mut tick = 0u64;
         loop {
-            let (scene, active, w, h, fps, fade_ms) = {
+            let (mut scene, active, w, h, fps, fade_ms) = {
                 let c = config.lock().unwrap();
                 (c.scenes[c.active].clone(), c.active, c.width, c.height, c.fps.max(1), c.fade_ms)
             };
@@ -304,9 +339,15 @@ pub fn start(config: Arc<Mutex<Config>>) -> Video {
             let cards = tick % (fps as u64 / 10).max(1) == 0;
             let mut thumbs = HashMap::new();
             let mut ready = true;
-            for src in scene.sources.iter().filter(|s| s.visible) {
+            for src in scene.sources.iter_mut().filter(|s| s.visible) {
+                // Video files decode at canvas size, so moving or resizing the box
+                // does not restart them.
+                let mut decode = src.clone();
+                if matches!(src.kind, Kind::Video { .. }) {
+                    (decode.w, decode.h) = (w, h);
+                }
                 let capture = methods(&src.kind) > 0;
-                let key = format!("{:?}|{}x{}|{fps}|{:?}", src.kind, src.w, src.h, path);
+                let key = format!("{:?}|{}x{}|{fps}|{:?}", src.kind, decode.w, decode.h, path);
                 let slot = slots.entry(src.id).or_insert_with(|| Slot {
                     key: String::new(),
                     capture: None,
@@ -318,7 +359,12 @@ pub fn start(config: Arc<Mutex<Config>>) -> Video {
                 });
                 let changed = slot.key != key;
                 if capture {
-                    let exited = slot.capture.as_mut().map(|c| matches!(c.child.try_wait(), Ok(Some(_)))).unwrap_or(false);
+                    // A video that played through once holds its last frame.
+                    let once = matches!(src.kind, Kind::Video { looping: false, .. });
+                    let exited = slot.capture.as_mut().is_some_and(|c| match c.child.try_wait() {
+                        Ok(Some(status)) => !(once && status.success()),
+                        _ => false,
+                    });
                     if exited {
                         let c = slot.capture.take().unwrap();
                         slot.error = c.error.lock().unwrap().clone();
@@ -340,7 +386,7 @@ pub fn start(config: Arc<Mutex<Config>>) -> Video {
                         let previous = slot.capture.take().and_then(|c| c.latest.lock().unwrap().clone());
                         slot.key = key;
                         match &path {
-                            Some(p) => match spawn_capture(p, src, fps, slot.method, previous) {
+                            Some(p) => match spawn_capture(p, &decode, fps, slot.method, previous) {
                                 Ok(c) => slot.capture = Some(c),
                                 Err(e) => {
                                     slot.error = e;

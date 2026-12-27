@@ -308,7 +308,7 @@ impl App {
         } else {
             let id = c.next_id;
             c.next_id += 1;
-            c.scenes[0].sources.insert(0, Source { id, name: "Screen".into(), kind, x: 0, y: 0, w, h, visible: true, opacity: 1.0 });
+            c.scenes[0].sources.insert(0, Source { id, name: "Screen".into(), kind, x: 0, y: 0, w, h, visible: true, opacity: 1.0, volume: 1.0, muted: false });
         }
         c.active = 0;
     }

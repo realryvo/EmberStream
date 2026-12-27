@@ -93,7 +93,7 @@ impl App {
                     id: c.next_id,
                     name: "Screen".into(),
                     kind: Kind::Display { x: m.x, y: m.y, w: m.w, h: m.h },
-                    x: 0, y: 0, w: c.width, h: c.height, visible: true, opacity: 1.0,
+                    x: 0, y: 0, w: c.width, h: c.height, visible: true, opacity: 1.0, volume: 1.0, muted: false,
                 });
                 c.next_id += 1;
             }
@@ -576,7 +576,7 @@ impl App {
     fn add_source(&mut self, c: &mut Config, name: String, kind: Kind) {
         let (cw, ch) = (c.width, c.height);
         let (w, h) = match kind {
-            Kind::Display { .. } | Kind::Window { .. } => (cw, ch),
+            Kind::Display { .. } | Kind::Window { .. } | Kind::Video { .. } => (cw, ch),
             Kind::Webcam { .. } | Kind::Image { .. } => (cw / 4, ch / 4),
             Kind::Text { .. } => (cw / 2, ch / 8),
             Kind::Color { .. } => (cw / 3, ch / 6),
@@ -585,7 +585,7 @@ impl App {
         c.next_id += 1;
         let (x, y) = (((cw - w) / 2) as i32, ((ch - h) / 2) as i32);
         let active = c.active;
-        c.scenes[active].sources.push(Source { id, name, kind, x, y, w, h, visible: true, opacity: 1.0 });
+        c.scenes[active].sources.push(Source { id, name, kind, x, y, w, h, visible: true, opacity: 1.0, volume: 1.0, muted: false });
         self.selected = Some(id);
         self.tab = 0;
         self.dock = 0;
@@ -687,6 +687,14 @@ impl App {
                         self.dock = 1;
                     }
                 }
+                if add_card(ui, "Video file", "MP4, MKV, MOV…") {
+                    // On Windows, cancelling the file window adds nothing.
+                    let picked = pick_video();
+                    if !cfg!(windows) || picked.is_some() {
+                        let path = picked.unwrap_or_default();
+                        new = Some((file_name(&path), Kind::Video { path, looping: true, take: 0 }));
+                    }
+                }
                 if add_card(ui, "Image", "PNG or JPG") {
                     new = Some(("Image".into(), Kind::Image { path: String::new() }));
                 }
@@ -741,6 +749,26 @@ impl App {
                                 ui.label("Color");
                                 ui.color_edit_button_srgb(color);
                             });
+                        }
+                        Kind::Video { path, looping, take } => {
+                            ui.label("Video file. Paste the path, browse,\nor drag a file onto the window:");
+                            ui.text_edit_singleline(path);
+                            ui.horizontal(|ui| {
+                                if ui.button("Browse…").clicked() {
+                                    if let Some(p) = pick_video() {
+                                        *path = p;
+                                    }
+                                }
+                                if ui.button("Restart").clicked() {
+                                    *take = take.wrapping_add(1);
+                                }
+                                ui.checkbox(looping, "Loop");
+                            });
+                            if let Some(f) = ui.ctx().input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+                                *path = f.display().to_string();
+                            }
+                            ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false).text("Volume"));
+                            ui.checkbox(&mut s.muted, "Mute");
                         }
                         Kind::Image { path } => {
                             ui.label("Image file (PNG/JPG). Paste the full path\nor drag a file onto the window:");
@@ -1081,6 +1109,22 @@ impl App {
         if let Some(i) = remove {
             c.app_audio.remove(i);
         }
+        let active = c.active;
+        for s in c.scenes[active].sources.iter_mut().filter(|s| s.visible && matches!(s.kind, Kind::Video { .. })) {
+            let level = live.get(&s.id).map_or(0.0, |l| l.0);
+            ui.horizontal(|ui| {
+                let name: String = s.name.chars().take(8).collect();
+                ui.add_sized([58.0, 20.0], egui::Label::new(name).truncate()).on_hover_text(&s.name);
+                ui.add_sized([151.0, 20.0], egui::Label::new(RichText::new("Video file").size(12.0).color(DIM)));
+                let mut heard = !s.muted;
+                theme::toggle(ui, &mut heard).on_hover_text("Mute / unmute");
+                s.muted = !heard;
+                ui.spacing_mut().slider_width = 100.0;
+                ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false));
+                let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 80.0).max(40.0), 9.0), Sense::hover());
+                meter(ui, r, level);
+            });
+        }
         ui.horizontal(|ui| {
             if matches!(self.phase, setup::Phase::Main) && ui.button("+ App audio").clicked() {
                 self.open_add();
@@ -1366,6 +1410,26 @@ fn encoder_name(encoder: &str) -> &str {
         "h264_qsv" => "Intel QuickSync",
         other => other,
     }
+}
+
+#[cfg(windows)]
+fn pick_video() -> Option<String> {
+    rfd::FileDialog::new()
+        .add_filter("Video", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "wmv", "gif"])
+        .add_filter("All files", &["*"])
+        .pick_file()
+        .map(|p| p.display().to_string())
+}
+
+#[cfg(not(windows))]
+fn pick_video() -> Option<String> {
+    None
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_stem()
+        .map_or("Video".into(), |n| n.to_string_lossy().chars().take(24).collect())
 }
 
 /// "Spotify.exe" -> "Spotify"

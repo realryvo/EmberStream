@@ -4,6 +4,7 @@ use crate::config::Config;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::appaudio;
 use crate::denoise::Cleaner;
+use crate::media;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -147,11 +148,17 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
         let mut apps: HashMap<u64, AppChannel> = HashMap::new();
         let mut cleaner = Cleaner::new();
         let cleaned: Queue = Queue::default();
+        let mut video_levels: HashMap<u64, f32> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let (channels, wanted, filter) = {
+            let (channels, wanted, filter, videos) = {
                 let c = config.lock().unwrap();
-                ([c.desktop.clone(), c.mic.clone()], c.app_audio.clone(), c.mic_filter.clone())
+                let videos: HashMap<u64, f32> = c.scenes[c.active]
+                    .sources
+                    .iter()
+                    .map(|s| (s.id, if s.muted { 0.0 } else { s.volume }))
+                    .collect();
+                ([c.desktop.clone(), c.mic.clone()], c.app_audio.clone(), c.mic_filter.clone(), videos)
             };
             apps.retain(|id, _| wanted.iter().any(|w| w.id == *id));
             for w in &wanted {
@@ -223,6 +230,22 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
                 drop(q);
                 app.level = peak.max(app.level * 0.92);
             }
+            let playing = media::playing();
+            video_levels.retain(|id, _| playing.iter().any(|p| p.0 == *id));
+            for (id, queue) in &playing {
+                let gain = videos.get(id).copied().unwrap_or(0.0);
+                let mut peak = 0.0f32;
+                let mut q = queue.lock().unwrap();
+                for m in mix.iter_mut() {
+                    let Some(s) = q.pop_front() else { break };
+                    for c in 0..2 {
+                        m[c] += s[c] * gain;
+                        peak = peak.max((s[c] * gain).abs());
+                    }
+                }
+                let level = video_levels.entry(*id).or_default();
+                *level = peak.max(*level * 0.92);
+            }
             let mut bytes = Vec::with_capacity(n * 4);
             for s in mix.iter().flatten() {
                 bytes.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
@@ -232,6 +255,7 @@ pub fn start(config: Arc<Mutex<Config>>) -> Audio {
                 a.levels[i] = peaks[i].max(a.levels[i] * 0.92);
             }
             a.apps = apps.iter().map(|(id, app)| (*id, (app.level, app.status.lock().unwrap().clone()))).collect();
+            a.apps.extend(video_levels.iter().map(|(id, level)| (*id, (*level, String::new()))));
             if !bytes.is_empty() {
                 a.sinks.retain(|tx| !matches!(tx.try_send(bytes.clone()), Err(TrySendError::Disconnected(_))));
             }
