@@ -33,6 +33,8 @@ pub struct Editor {
     thumb_jobs: (Sender<(String, Option<Vec<u8>>)>, Receiver<(String, Option<Vec<u8>>)>),
     importing: Option<Receiver<Result<Clip, String>>>,
     export: Option<Export>,
+    /// The finished export has been announced.
+    announced: bool,
     titles: HashMap<String, PathBuf>,
     font: Option<ab_glyph::FontVec>,
     message: String,
@@ -115,6 +117,7 @@ impl Editor {
             thumb_jobs: channel(),
             importing: None,
             export: None,
+            announced: false,
             titles: HashMap::new(),
             font: crate::video::load_font(),
             message: String::new(),
@@ -339,9 +342,20 @@ impl Editor {
         let titles = self.title_pictures(w, h);
         let graph = project::graph(&self.project, 0, w, h, fps, &titles);
         match Export::start(ffmpeg, graph, encoder, file) {
-            Ok(e) => self.export = Some(e),
+            Ok(e) => {
+                self.export = Some(e);
+                self.announced = false;
+            }
             Err(e) => self.message = e,
         }
+    }
+
+    /// The result of an export that has just ended, given out once.
+    pub fn take_finished(&mut self) -> Option<Result<String, String>> {
+        let export = self.export.as_ref().filter(|_| !self.announced)?;
+        let result = export.result.lock().unwrap().clone()?;
+        self.announced = true;
+        Some(result.map(|()| export.file.display().to_string()))
     }
 
     /// Draws the whole editor. Returns true when the user presses Home.
@@ -849,7 +863,7 @@ fn glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, k: f32, color: Color32) {
 }
 
 impl App {
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.stream.is_some() || self.record.is_some() || self.preparing.is_some()
     }
 

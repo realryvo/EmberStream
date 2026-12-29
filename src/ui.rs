@@ -8,6 +8,7 @@ use crate::output::{Encoder, Endpoint, Health, Stream};
 use crate::theme::{self, caption, heading, white, Icon, Light, ACCENT, DIM, GREEN, RED, TEXT, YELLOW};
 use crate::video::{self, Video};
 use crate::panels;
+use crate::tray;
 use crate::{ffmpeg, win};
 use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, ViewportCommand};
 use std::collections::HashMap;
@@ -32,7 +33,29 @@ enum Drag {
     Resize,
 }
 
+/// A notification in the corner of the window.
+struct Toast {
+    title: &'static str,
+    text: String,
+    color: Color32,
+    at: Instant,
+}
+
+const TOAST_TIME: Duration = Duration::from_secs(6);
+
 pub struct App {
+    tray: Receiver<tray::Event>,
+    in_tray: bool,
+    /// Set when the app should really close, not go to the tray.
+    quitting: bool,
+    toasts: Vec<Toast>,
+    notifications: bool,
+    /// The window is minimized or behind another one.
+    away_from_window: bool,
+    /// Last state seen for each platform, to notice changes.
+    platforms: HashMap<&'static str, u8>,
+    told_update: bool,
+    told_tray: bool,
     config: Arc<Mutex<Config>>,
     video: Video,
     audio: Audio,
@@ -105,7 +128,17 @@ impl App {
         let config = Arc::new(Mutex::new(c));
         let video = video::start(config.clone());
         let audio = audio::start(config.clone());
+        let wake = cc.egui_ctx.clone();
         let mut app = Self {
+            tray: tray::start(move || wake.request_repaint()),
+            in_tray: false,
+            quitting: false,
+            toasts: vec![],
+            notifications: true,
+            away_from_window: false,
+            platforms: HashMap::new(),
+            told_update: false,
+            told_tray: false,
             config, video, audio,
             ffmpeg: None,
             download: None,
@@ -172,7 +205,133 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>, color: Color32) {
-        self.message = Some((text.into(), color, Instant::now()));
+        let text = text.into();
+        let title = if color == RED {
+            "Something went wrong"
+        } else if color == YELLOW {
+            "Heads up"
+        } else {
+            "EmberStream"
+        };
+        self.toast(title, &text, color);
+        self.message = Some((text, color, Instant::now()));
+    }
+
+    /// Show a notification in the window, and as a Windows one if you can't see the window.
+    fn toast(&mut self, title: &'static str, text: &str, color: Color32) {
+        if !self.notifications {
+            return;
+        }
+        if self.in_tray || self.away_from_window {
+            tray::notify(title, text);
+        }
+        self.toasts.push(Toast { title, text: text.to_owned(), color, at: Instant::now() });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Notify about things that happen on their own: platforms dropping, updates, exports.
+    fn watch(&mut self) {
+        let health = self.stream.as_ref().map(|s| s.health()).unwrap_or_default();
+        if self.stream.is_none() {
+            self.platforms.clear();
+        }
+        for (name, state) in health {
+            let now = match &state {
+                Health::Connecting => 0,
+                Health::Live => 1,
+                Health::Retrying(_) => 2,
+                Health::Failed(_) => 3,
+            };
+            let before = self.platforms.insert(name, now).unwrap_or(0);
+            match (before, state) {
+                (0, Health::Live) => self.toast("You're live", &format!("Sending to {name}."), GREEN),
+                (2 | 3, Health::Live) => self.toast("Back online", &format!("{name} reconnected."), GREEN),
+                (0 | 1, Health::Retrying(e)) => self.toast("Connection lost", &format!("Reconnecting to {name}. {e}"), YELLOW),
+                (0..=2, Health::Failed(e)) => self.toast("Stream problem", &format!("{name} failed. {e}"), RED),
+                _ => {}
+            }
+        }
+        let update = self.updater.lock().unwrap().clone();
+        if let update::State::Ready { version, .. } = update {
+            if !std::mem::replace(&mut self.told_update, true) {
+                self.toast("Update ready", &format!("Version {version} is ready to install."), ACCENT);
+            }
+        }
+        if let Some(result) = self.editor.as_mut().and_then(|e| e.take_finished()) {
+            match result {
+                Ok(file) => self.toast("Export finished", &format!("Saved {file}"), GREEN),
+                Err(e) => self.toast("Export failed", &e, RED),
+            }
+        }
+    }
+
+    /// Closing to the tray, coming back, and quitting.
+    fn window_events(&mut self, ctx: &egui::Context, c: &Config) {
+        let (close, minimized, focused) = ctx.input(|i| (i.viewport().close_requested(), i.viewport().minimized.unwrap_or(false), i.viewport().focused.unwrap_or(true)));
+        self.away_from_window = minimized || !focused;
+        let in_app = !matches!(self.phase, Phase::Loading | Phase::Setup);
+        if close && c.close_to_tray && !self.quitting && in_app {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if !self.in_tray && tray::hide() {
+                self.in_tray = true;
+                self.show_settings = false;
+                if let Some(editor) = &mut self.editor {
+                    editor.pause();
+                }
+                if !std::mem::replace(&mut self.told_tray, true) {
+                    let still = if self.busy() { "Your stream or recording keeps going." } else { "Click the flame icon to open it again." };
+                    tray::notify("EmberStream is still running", &format!("{still} Right-click the icon to quit."));
+                }
+            }
+        }
+        while let Ok(event) = self.tray.try_recv() {
+            match event {
+                tray::Event::Show => {
+                    tray::show();
+                    self.in_tray = false;
+                }
+                // Never end a stream by accident.
+                tray::Event::Quit if self.busy() => {
+                    tray::show();
+                    self.in_tray = false;
+                    self.say("Stop streaming and recording before quitting.", YELLOW);
+                }
+                tray::Event::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Notifications stacked in the bottom right corner.
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.at.elapsed() < TOAST_TIME);
+        if self.toasts.is_empty() || self.in_tray || self.phase == Phase::Loading {
+            return;
+        }
+        let mut dismissed = None;
+        egui::Area::new(egui::Id::new("toasts")).order(egui::Order::Tooltip).anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -40.0]).show(ctx, |ui| {
+            for (i, t) in self.toasts.iter().enumerate() {
+                let card = theme::glass().show(ui, |ui| {
+                    ui.set_width(280.0);
+                    ui.label(RichText::new(t.title).strong().color(t.color));
+                    ui.add(egui::Label::new(RichText::new(&t.text).size(12.5)).wrap());
+                });
+                let r = card.response.rect;
+                ui.painter().rect_filled(Rect::from_min_max(r.min + vec2(0.0, 10.0), pos2(r.left() + 3.0, r.bottom() - 10.0)), 1, t.color);
+                if ui.interact(r, ui.id().with(("toast", i)), Sense::click()).on_hover_text("Click to dismiss").clicked() {
+                    dismissed = Some(i);
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(i) = dismissed {
+            self.toasts.remove(i);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     /// Turn the switched-on destinations into server + key, using accounts where connected.
@@ -432,7 +591,10 @@ impl App {
         self.last_save = Instant::now() - Duration::from_secs(2);
         self.save(c);
         match update::install(&file) {
-            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Ok(()) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             Err(e) => {
                 *self.updater.lock().unwrap() = update::State::Idle;
                 self.say(format!("Update failed: {e}"), RED);
@@ -1257,6 +1419,10 @@ impl App {
                     self.show_settings = false;
                     self.restart_setup = true;
                 }
+                heading(ui, "App");
+                ui.checkbox(&mut c.close_to_tray, "Closing the window keeps EmberStream in the tray");
+                ui.checkbox(&mut c.notifications, "Show notifications");
+                ui.separator();
                 heading(ui, "Files");
                 ui.label("Recording folder");
                 ui.add(egui::TextEdit::singleline(&mut c.record_dir).desired_width(400.0));
@@ -1287,6 +1453,9 @@ impl eframe::App for App {
             c.encoder = found.into();
         }
         self.sample_health();
+        self.notifications = c.notifications;
+        self.window_events(ctx, &c);
+        self.watch();
         self.finish_install(ctx, &c);
         // The window exists after a frame or two.
         self.frames_drawn = self.frames_drawn.saturating_add(1);
@@ -1295,7 +1464,9 @@ impl eframe::App for App {
         }
         theme::wallpaper(ctx);
         let away = matches!(self.phase, Phase::Choose | Phase::Edit);
-        self.video.lock().unwrap().paused = away;
+        // Nothing to draw for while it sits in the tray.
+        self.video.lock().unwrap().paused = away || (self.in_tray && !self.busy());
+        let tick = if self.in_tray { 250 } else { 33 };
         if away {
             if self.phase == Phase::Choose {
                 self.chooser(ctx);
@@ -1306,6 +1477,7 @@ impl eframe::App for App {
             }
             // Same as the end of a normal frame.
             resize_edges(ctx);
+            self.draw_toasts(ctx);
             self.save(&c);
             *self.config.lock().unwrap() = c;
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -1318,6 +1490,7 @@ impl eframe::App for App {
                 self.setup(ctx, &mut c);
                 self.settings(ctx, &mut c);
             }
+            self.draw_toasts(ctx);
             self.save(&c);
             *self.config.lock().unwrap() = c;
             return;
@@ -1343,12 +1516,14 @@ impl eframe::App for App {
         if std::mem::take(&mut self.restart_setup) {
             self.start_setup(ctx);
         }
+        self.draw_toasts(ctx);
         self.save(&c);
         *self.config.lock().unwrap() = c;
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(Duration::from_millis(tick));
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        tray::remove();
         self.config.lock().unwrap().save();
         if let Some(s) = &mut self.stream {
             s.finish();

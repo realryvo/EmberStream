@@ -29,4 +29,6 @@ jobs:
         run: |
           cp target/release/emberstream.exe EmberStream.exe
           sha256sum EmberStream.exe > EmberStream.exe.sha256
-          gh release create "$VERSION" EmberStream.exe EmberStream.exe.sha256 --target "$GITHUB_SHA" --title "EmberStream $VERSION" --generate-notes
+          makensis="/c/Program Files (x86)/NSIS/makensis.exe"
+          MSYS_NO_PATHCONV=1 "$makensis" "-DVERSION=${VERSION#v}" "-DEXE=$(cygpath -w "$PWD/EmberStream.exe")" "-DOUT=$(cygpath -w "$PWD/EmberStream-Setup.exe")" installer/EmberStream.nsi
+          gh release create "$VERSION" EmberStream-Setup.exe EmberStream.exe EmberStream.exe.sha256 --target "$GITHUB_SHA" --title "EmberStream $VERSION" --generate-notes

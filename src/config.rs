@@ -164,6 +164,9 @@ pub struct Config {
     pub stream_layout: Vec<crate::panels::Slot>,
     pub edit_layout: Vec<crate::panels::Slot>,
     pub lock_layout: bool,
+    /// The close button keeps the app running by the clock.
+    pub close_to_tray: bool,
+    pub notifications: bool,
 }
 
 impl Default for Config {
@@ -214,6 +217,8 @@ impl Default for Config {
             stream_layout: vec![],
             edit_layout: vec![],
             lock_layout: false,
+            close_to_tray: true,
+            notifications: true,
         }
     }
 }

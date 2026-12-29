@@ -2,6 +2,19 @@
 
 A small OBS-style streaming, multistreaming and recording app for Windows 10/11 (64-bit), written in Rust.
 
+## Install (Windows 10 or 11)
+Download **EmberStream-Setup.exe** and run it. It installs for your user only, so no
+administrator password is needed. The app is not code-signed, so Windows may show
+"Windows protected your PC": click **More info > Run anyway**. Remove it from
+**Settings > Apps** like any other app; your settings and projects are kept.
+
+## Tray and notifications
+The window's close button keeps EmberStream running by the clock, so a stream or
+recording carries on. Click the flame icon to open it, or right-click it and choose
+**Quit**. You get a notification when you go live, lose a connection, finish an export
+or have an update; if the window is hidden or behind your game, Windows shows it too.
+Both can be turned off in **Settings > App**.
+
 ## Run it
 1. Extract the whole zip to a folder (for example `C:\EmberStream`).
 2. Double-click `EmberStream.exe`. If Windows SmartScreen appears (the app is not
