@@ -9,6 +9,7 @@ mod health;
 mod media;
 mod music;
 mod output;
+mod panels;
 mod project;
 mod theme;
 mod ui;

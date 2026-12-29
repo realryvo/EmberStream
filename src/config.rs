@@ -160,6 +160,10 @@ pub struct Config {
     pub monitor_video: bool,
     pub mic_filter: MicFilter,
     pub setup_done: bool,
+    /// Where the panels are on the stream screen and in the editor.
+    pub stream_layout: Vec<crate::panels::Slot>,
+    pub edit_layout: Vec<crate::panels::Slot>,
+    pub lock_layout: bool,
 }
 
 impl Default for Config {
@@ -207,6 +211,9 @@ impl Default for Config {
             monitor_video: true,
             mic_filter: MicFilter::default(),
             setup_done: false,
+            stream_layout: vec![],
+            edit_layout: vec![],
+            lock_layout: false,
         }
     }
 }

@@ -71,6 +71,9 @@ impl Clip {
 #[serde(default)]
 pub struct Project {
     pub clips: Vec<Clip>,
+    /// Everything imported, whether or not it is on the timeline.
+    #[serde(default)]
+    pub media: Vec<Clip>,
     pub music: String,
     pub music_volume: f32,
     pub width: u32,
@@ -80,7 +83,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { clips: vec![], music: String::new(), music_volume: 0.35, width: 1920, height: 1080, fps: 30 }
+        Self { clips: vec![], media: vec![], music: String::new(), music_volume: 0.35, width: 1920, height: 1080, fps: 30 }
     }
 }
 

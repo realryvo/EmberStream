@@ -62,16 +62,26 @@ fn pick_save(_: &str, ext: &str) -> Option<PathBuf> {
     Some(folder().join(format!("My video.{ext}")))
 }
 
+/// Every file on the timeline also shows in the media panel.
+fn list_media(p: &mut Project) {
+    for clip in &p.clips {
+        if !p.media.iter().any(|m| m.path == clip.path) {
+            p.media.push(clip.clone());
+        }
+    }
+}
+
 fn clock(t: f64) -> String {
     format!("{}:{:04.1}", (t / 60.0) as u32, t % 60.0)
 }
 
 impl Editor {
     pub fn new(ctx: &egui::Context) -> Self {
-        let project: Project = std::fs::read_to_string(folder().join("project.json"))
+        let mut project: Project = std::fs::read_to_string(folder().join("project.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        list_media(&mut project);
         let (stills, jobs) = channel::<Still>();
         let (results, pictures) = channel();
         let repaint = ctx.clone();
@@ -219,6 +229,9 @@ impl Editor {
             loop {
                 match rx.try_recv() {
                     Ok(Ok(clip)) => {
+                        if !self.project.media.iter().any(|m| m.path == clip.path) {
+                            self.project.media.push(clip.clone());
+                        }
                         self.project.clips.push(clip);
                         self.selected = self.project.clips.len() - 1;
                     }
@@ -331,8 +344,8 @@ impl Editor {
         }
     }
 
-    /// Draws the whole editor. Returns true when the user asks to go back.
-    pub fn show(&mut self, ctx: &egui::Context, ffmpeg: Option<&std::path::Path>, encoder: &str) -> bool {
+    /// Draws the whole editor. Returns true when the user presses Home.
+    pub fn show(&mut self, ctx: &egui::Context, ffmpeg: Option<&std::path::Path>, encoder: &str, layout: &mut Vec<panels::Slot>, locked: &mut bool, rail: impl FnOnce(&egui::Context)) -> bool {
         self.update(ctx, ffmpeg);
         let mut home = false;
         let typing = ctx.wants_keyboard_input();
@@ -360,13 +373,13 @@ impl Editor {
             self.import(f, dropped);
         }
 
-        let edge = |top, bottom| theme::glass().outer_margin(egui::Margin { left: 10, right: 10, top, bottom });
-        egui::TopBottomPanel::top("edit-top").show_separator_line(false).frame(edge(10, 5)).show(ctx, |ui| {
+        egui::TopBottomPanel::top("edit-top").show_separator_line(false).frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(14, 7))).show(ctx, |ui| {
             let bar = ui.interact(ui.max_rect(), ui.id().with("titlebar"), Sense::click_and_drag());
             if bar.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
                 let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 match theme::traffic_lights(ui) {
                     Some(Light::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -375,18 +388,15 @@ impl Editor {
                     None => {}
                 }
                 ui.add_space(8.0);
-                home = theme::capsule(ui, Icon::None, "Home", white(22), 72.0).clicked();
-                ui.label(RichText::new("Editor").size(16.0).strong());
+                wordmark(ui);
+                ui.add_space(8.0);
+                home = ui.button("Home").clicked();
+                panels::menu(ui, layout, &EDIT_PANELS, locked);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ready = !self.project.clips.is_empty() && self.export.is_none();
-                    if theme::capsule(ui, Icon::None, "Export", BLUE, 96.0).clicked() && ready {
+                    if theme::capsule(ui, Icon::None, "EXPORT", ACCENT, 96.0).clicked() && ready {
                         if let Some(f) = ffmpeg {
                             self.export_now(f, encoder);
-                        }
-                    }
-                    if theme::capsule(ui, Icon::None, "Import", white(30), 86.0).clicked() {
-                        if let Some(f) = ffmpeg {
-                            self.import(f, pick_files("Video and photos", &VIDEO_TYPES));
                         }
                     }
                     if ui.button("New").on_hover_text("Clear the timeline (Undo brings it back)").clicked() {
@@ -397,7 +407,10 @@ impl Editor {
                     if ui.button("Open…").clicked() {
                         let file = pick_files("EmberStream project", &["json"]).into_iter().next();
                         match file.and_then(|f| std::fs::read_to_string(f).ok()).map(|t| serde_json::from_str(&t)) {
-                            Some(Ok(p)) => self.project = p,
+                            Some(Ok(p)) => {
+                                self.project = p;
+                                list_media(&mut self.project);
+                            }
                             Some(Err(_)) => self.message = "That is not a project file".into(),
                             None => {}
                         }
@@ -420,40 +433,128 @@ impl Editor {
             });
         });
 
-        egui::TopBottomPanel::bottom("timeline").show_separator_line(false).frame(edge(5, 10)).show(ctx, |ui| {
-            self.timeline(ui, ffmpeg);
-        });
+        // After the top bar, so the bar spans the whole window.
+        rail(ctx);
 
-        egui::SidePanel::right("edit-side").exact_width(290.0).resizable(false).show_separator_line(false)
-            .frame(theme::glass().outer_margin(egui::Margin { left: 5, right: 10, top: 5, bottom: 5 }))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.inspector(ui));
-            });
-
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(10))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(4))).show(ctx, |ui| {
             let area = ui.available_rect_before_wrap();
-            let (w, h) = (self.project.width as f32, self.project.height as f32);
-            let k = (area.width() / w).min(area.height() / h);
-            let r = Rect::from_center_size(area.center(), vec2(w * k, h * k));
-            ui.painter().rect_filled(r, 8, Color32::BLACK);
-            match &self.texture {
-                Some(t) => {
-                    ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let fixed = *locked;
+            panels::show(ui, area, layout, &EDIT_PANELS, fixed, |ui, id| {
+                let scroll = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| add(ui));
+                };
+                match id {
+                    "media" => self.media(ui, ffmpeg),
+                    "preview" => self.viewer(ui, ffmpeg),
+                    "clip" => scroll(ui, &mut |ui| self.inspector(ui)),
+                    "project" => scroll(ui, &mut |ui| self.project_settings(ui)),
+                    _ => self.timeline(ui, ffmpeg),
                 }
-                None => {
-                    let text = if ffmpeg.is_none() {
-                        "FFmpeg is needed: go Home, then Record / Stream to install it"
-                    } else if self.project.clips.is_empty() {
-                        "Press Import, or drag videos and photos here"
-                    } else {
-                        "Loading preview…"
-                    };
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), DIM);
-                }
-            }
+            });
         });
         self.export_window(ctx);
         home
+    }
+
+    /// A small picture of a moment in a file, made in the background the first time.
+    fn thumb(&mut self, ctx: &egui::Context, ffmpeg: Option<&std::path::Path>, clip: &Clip) -> Option<egui::TextureId> {
+        let key = format!("{}@{}", clip.path, clip.start as u64);
+        if let Some(t) = self.thumbs.get(&key) {
+            return t.as_ref().map(|t| t.id());
+        }
+        let f = ffmpeg?.to_path_buf();
+        self.thumbs.insert(key.clone(), None);
+        let (file, at, tx) = (clip.path.clone(), if clip.photo { 0.0 } else { clip.start }, self.thumb_jobs.0.clone());
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((key, project::thumbnail(&f, &file, at)));
+            repaint.request_repaint();
+        });
+        None
+    }
+
+    fn media(&mut self, ui: &mut egui::Ui, ffmpeg: Option<&std::path::Path>) {
+        if theme::capsule(ui, Icon::None, "+ Import", theme::RAISED, ui.available_width()).clicked() {
+            if let Some(f) = ffmpeg {
+                self.import(f, pick_files("Video and photos", &VIDEO_TYPES));
+            }
+        }
+        let (mut add, mut remove) = (None, None);
+        egui::ScrollArea::vertical().id_salt("media").auto_shrink([false, false]).show(ui, |ui| {
+            if self.project.media.is_empty() {
+                theme::caption(ui, "Imported videos and photos are listed here. You can also drag files onto the window.", DIM);
+            }
+            for i in 0..self.project.media.len() {
+                let clip = self.project.media[i].clone();
+                let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                let p = ui.painter().clone();
+                if response.hovered() {
+                    p.rect_filled(r, 5, white(10));
+                }
+                let at = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(72.0, 42.0));
+                p.rect_filled(at, 4, Color32::BLACK);
+                if let Some(t) = self.thumb(ui.ctx(), ffmpeg, &clip) {
+                    p.image(t, at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                let text = p.with_clip_rect(Rect::from_min_max(pos2(at.right() + 8.0, r.top()), r.max).intersect(ui.clip_rect()));
+                text.text(pos2(at.right() + 8.0, r.top() + 16.0), egui::Align2::LEFT_CENTER, clip.name(), egui::FontId::proportional(12.5), TEXT);
+                let detail = if clip.photo { "Photo".to_string() } else { clock(clip.source_len) };
+                text.text(pos2(at.right() + 8.0, r.top() + 35.0), egui::Align2::LEFT_CENTER, detail, egui::FontId::proportional(11.0), DIM);
+                let response = response.on_hover_text("Click to add to the end of the timeline. Right-click to remove.");
+                if response.clicked() {
+                    add = Some(clip);
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Remove from media").clicked() {
+                        remove = Some(i);
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
+        if let Some(clip) = add {
+            self.project.clips.push(clip);
+            self.selected = self.project.clips.len() - 1;
+        }
+        if let Some(i) = remove {
+            self.project.media.remove(i);
+        }
+    }
+
+    fn viewer(&mut self, ui: &mut egui::Ui, ffmpeg: Option<&std::path::Path>) {
+        let all = ui.available_rect_before_wrap();
+        let area = all.with_max_y(all.bottom() - 40.0);
+        let (w, h) = (self.project.width as f32, self.project.height as f32);
+        let k = (area.width() / w).min(area.height() / h).max(0.0);
+        let r = Rect::from_center_size(area.center(), vec2(w * k, h * k));
+        ui.painter().rect_filled(r, 4, Color32::BLACK);
+        match &self.texture {
+            Some(t) => {
+                ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                let text = if ffmpeg.is_none() {
+                    "FFmpeg is needed: open the Stream screen to install it"
+                } else if self.project.clips.is_empty() {
+                    "Press Import, or drag videos here"
+                } else {
+                    "Loading preview…"
+                };
+                ui.painter().with_clip_rect(area).text(area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), DIM);
+            }
+        }
+        let bar = all.with_min_y(all.bottom() - 34.0);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let (icon, label) = if self.player.is_some() { (Icon::Stop, "Pause") } else { (Icon::Play, "Play") };
+        if theme::capsule(&mut ui, icon, label, ACCENT, 90.0).clicked() {
+            if let Some(f) = ffmpeg {
+                self.toggle_play(f);
+            }
+        }
+        ui.label(format!("{} / {}", clock(self.time), clock(self.project.duration())));
+        if !self.message.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&self.message).size(11.5).color(YELLOW)).truncate());
+        }
     }
 
     fn export_window(&mut self, ctx: &egui::Context) {
@@ -461,7 +562,7 @@ impl Editor {
         let done = export.result.lock().unwrap().clone();
         let mut close = false;
         egui::Window::new("Export").collapsible(false).resizable(false)
-            .frame(theme::glass().fill(Color32::from_rgb(36, 36, 50)).inner_margin(egui::Margin::same(18)))
+            .frame(theme::glass().fill(theme::PANEL).inner_margin(egui::Margin::same(18)))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_width(380.0);
@@ -492,11 +593,10 @@ impl Editor {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().slider_width = 90.0;
-        if !self.message.is_empty() {
-            ui.label(RichText::new(&self.message).size(11.5).color(YELLOW));
+        if self.project.clips.is_empty() {
+            theme::caption(ui, "Add a clip to the timeline to edit it.", DIM);
         }
         if let Some(clip) = self.project.clips.get_mut(self.selected) {
-            theme::heading(ui, "CLIP");
             ui.add(egui::Label::new(RichText::new(clip.name()).strong()).truncate());
             let max = clip.source_len;
             if clip.photo {
@@ -547,7 +647,10 @@ impl Editor {
             });
             ui.separator();
         }
-        theme::heading(ui, "PROJECT");
+    }
+
+    fn project_settings(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().slider_width = 90.0;
         let p = &mut self.project;
         let sizes = [("1080p wide", 1920, 1080), ("720p wide", 1280, 720), ("4K wide", 3840, 2160), ("Vertical 9:16", 1080, 1920), ("Square", 1080, 1080)];
         let current = sizes.iter().find(|s| (s.1, s.2) == (p.width, p.height)).map_or("Custom", |s| s.0);
@@ -581,15 +684,7 @@ impl Editor {
     }
 
     fn timeline(&mut self, ui: &mut egui::Ui, ffmpeg: Option<&std::path::Path>) {
-        ui.horizontal(|ui| {
-            let (icon, label) = if self.player.is_some() { (Icon::Stop, "Pause") } else { (Icon::Play, "Play") };
-            if theme::capsule(ui, icon, label, BLUE, 90.0).clicked() {
-                if let Some(f) = ffmpeg {
-                    self.toggle_play(f);
-                }
-            }
-            ui.label(format!("{} / {}", clock(self.time), clock(self.project.duration())));
-            ui.separator();
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Split (S)").clicked() {
                 self.split();
             }
@@ -614,10 +709,10 @@ impl Editor {
             ui.label("Zoom");
             ui.add(egui::Slider::new(&mut self.zoom, 4.0..=200.0).logarithmic(true).show_value(false));
         });
-        egui::ScrollArea::horizontal().auto_shrink([false, false]).max_height(112.0).drag_to_scroll(false).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
             let zoom = self.zoom;
             let width = (self.project.duration() as f32 * zoom + 200.0).max(ui.available_width());
-            let (area, _) = ui.allocate_exact_size(vec2(width, 100.0), Sense::hover());
+            let (area, _) = ui.allocate_exact_size(vec2(width, 154.0), Sense::hover());
             let ruler = Rect::from_min_size(area.min, vec2(width, 20.0));
             let seek = ui.interact(ruler, ui.id().with("ruler"), Sense::click_and_drag());
             if let Some(p) = seek.interact_pointer_pos() {
@@ -638,7 +733,7 @@ impl Editor {
                 let x = area.left() + self.project.begins(i) as f32 * zoom;
                 let overlap = self.project.overlap(i) as f32 * zoom;
                 let clip = &self.project.clips[i];
-                let r = Rect::from_min_size(pos2(x, area.top() + 26.0), vec2((clip.len() as f32 * zoom - 2.0).max(6.0), 70.0));
+                let r = Rect::from_min_size(pos2(x, area.top() + 52.0), vec2((clip.len() as f32 * zoom - 2.0).max(6.0), 70.0));
                 let response = ui.interact(r, ui.id().with(("clip", i)), Sense::click_and_drag());
                 let near = |p: egui::Pos2| if p.x < r.left() + 7.0 { -1 } else if p.x > r.right() - 7.0 { 1 } else { 0 };
                 if response.hover_pos().is_some_and(|p| near(p) != 0) {
@@ -654,26 +749,21 @@ impl Editor {
                     self.dragging = origin.map(|p| (i, near(p)));
                 }
                 let selected = self.selected == i;
-                painter.rect(r, 8, if selected { Color32::from_rgb(40, 70, 120) } else { Color32::from_rgb(52, 52, 70) },
-                    Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { BLUE } else { white(40) }), StrokeKind::Inside);
+                painter.rect(r, 8, if selected { Color32::from_rgb(70, 52, 52) } else { Color32::from_rgb(39, 54, 79) },
+                    Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { ACCENT } else { white(40) }), StrokeKind::Inside);
                 let inside = painter.with_clip_rect(r.shrink(3.0).intersect(ui.clip_rect()));
-                let key = format!("{}@{}", clip.path, clip.start as u64);
-                match self.thumbs.get(&key) {
-                    Some(Some(t)) => {
-                        let at = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(96.0, 54.0));
-                        inside.image(t.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    Some(None) => {}
-                    None => {
-                        if let Some(f) = ffmpeg {
-                            self.thumbs.insert(key.clone(), None);
-                            let (f, file, at, tx) = (f.to_path_buf(), clip.path.clone(), if clip.photo { 0.0 } else { clip.start }, self.thumb_jobs.0.clone());
-                            let repaint = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send((key, project::thumbnail(&f, &file, at)));
-                                repaint.request_repaint();
-                            });
-                        }
+                let clip = clip.clone();
+                if let Some(picture) = self.thumb(ui.ctx(), ffmpeg, &clip) {
+                    let at = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(96.0, 54.0));
+                    inside.image(picture, at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                // The title sits on its own row above the clip.
+                if !clip.title.trim().is_empty() {
+                    let row = Rect::from_min_size(pos2(r.left(), area.top() + 24.0), vec2(r.width(), 24.0));
+                    painter.rect_filled(row, 5, Color32::from_rgb(74, 58, 30));
+                    painter.with_clip_rect(row.shrink(3.0).intersect(ui.clip_rect())).text(row.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &clip.title, egui::FontId::proportional(11.5), TEXT);
+                    if ui.interact(row, ui.id().with(("title", i)), Sense::click()).clicked() {
+                        self.selected = i;
                     }
                 }
                 inside.text(r.left_bottom() + vec2(5.0, -3.0), egui::Align2::LEFT_BOTTOM, clip.name(), egui::FontId::proportional(11.0), Color32::WHITE);
@@ -703,50 +793,168 @@ impl Editor {
                 self.project.clips.insert(to.min(self.project.clips.len()), clip);
                 self.selected = to.min(self.project.clips.len() - 1);
             }
+            if !self.project.music.is_empty() {
+                let length = (self.project.duration() as f32 * zoom - 2.0).max(40.0);
+                let row = Rect::from_min_size(pos2(area.left(), area.top() + 126.0), vec2(length, 24.0));
+                painter.rect_filled(row, 5, Color32::from_rgb(35, 64, 47));
+                let name = std::path::Path::new(&self.project.music).file_name().map_or_else(|| self.project.music.clone(), |n| n.to_string_lossy().into_owned());
+                painter.with_clip_rect(row.shrink(3.0).intersect(ui.clip_rect())).text(row.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.5), TEXT);
+            }
             let x = area.left() + self.time as f32 * zoom;
             painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(2.0_f32, RED));
         });
     }
 }
 
+#[derive(Clone, Copy)]
+enum Glyph {
+    Home,
+    Stream,
+    Edit,
+    Settings,
+}
+
+/// The icons are drawn, so they look the same with any font.
+fn glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, k: f32, color: Color32) {
+    let s = Stroke::new(1.6_f32 * k.sqrt(), color);
+    let at = |x: f32, y: f32| c + vec2(x, y) * k;
+    let line = |a: egui::Pos2, b: egui::Pos2| {
+        p.line_segment([a, b], s);
+    };
+    match g {
+        Glyph::Home => {
+            line(at(-8.0, -1.0), at(0.0, -8.0));
+            line(at(0.0, -8.0), at(8.0, -1.0));
+            p.rect_stroke(Rect::from_min_max(at(-5.5, -1.0), at(5.5, 7.5)), 1, s, StrokeKind::Middle);
+        }
+        Glyph::Stream => {
+            p.circle_stroke(c, 8.0 * k, s);
+            p.circle_filled(c, 3.5 * k, color);
+        }
+        Glyph::Edit => {
+            p.circle_stroke(at(-5.0, 5.0), 3.0 * k, s);
+            p.circle_stroke(at(5.0, 5.0), 3.0 * k, s);
+            line(at(-3.0, 3.0), at(6.0, -8.0));
+            line(at(3.0, 3.0), at(-6.0, -8.0));
+        }
+        Glyph::Settings => {
+            p.circle_stroke(c, 5.0 * k, s);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin()) * k;
+                line(c + d * 5.5, c + d * 9.0);
+            }
+        }
+    }
+}
+
 impl App {
+    fn busy(&self) -> bool {
+        self.stream.is_some() || self.record.is_some() || self.preparing.is_some()
+    }
+
+    fn open_editor(&mut self, ctx: &egui::Context) {
+        if self.editor.is_none() {
+            self.editor = Some(Editor::new(ctx));
+        }
+        self.phase = Phase::Edit;
+    }
+
+    /// The strip of icons down the left side, on every screen.
+    pub(super) fn rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("rail").exact_width(54.0).resizable(false).frame(egui::Frame::new().fill(theme::BAR)).show(ctx, |ui| {
+            let all = ui.max_rect();
+            let busy = self.busy();
+            let items = [
+                (Glyph::Home, "Home", Phase::Choose, all.top() + 30.0),
+                (Glyph::Stream, "Record and stream", Phase::Main, all.top() + 78.0),
+                (Glyph::Edit, "Edit videos", Phase::Edit, all.top() + 126.0),
+            ];
+            let button = |ui: &mut egui::Ui, g: Glyph, hint: &str, y: f32, on: bool| {
+                let r = Rect::from_center_size(pos2(all.center().x, y), vec2(40.0, 40.0));
+                let response = ui.interact(r, ui.id().with(hint), Sense::click());
+                if on {
+                    ui.painter().rect_filled(r, 8, ACCENT.gamma_multiply(0.14));
+                } else if response.hovered() {
+                    ui.painter().rect_filled(r, 8, white(12));
+                }
+                glyph(ui.painter(), r.center(), g, 1.0, if on { ACCENT } else { DIM });
+                response.on_hover_text(hint).clicked()
+            };
+            for (g, hint, phase, y) in items {
+                let here = self.phase == phase;
+                if button(ui, g, hint, y, here) && !here {
+                    if busy && phase != Phase::Main {
+                        self.say("Stop streaming and recording first.", YELLOW);
+                    } else {
+                        if let Some(editor) = &mut self.editor {
+                            editor.pause();
+                        }
+                        match phase {
+                            Phase::Edit => self.open_editor(ctx),
+                            other => self.phase = other,
+                        }
+                    }
+                }
+            }
+            if button(ui, Glyph::Settings, "Settings", all.bottom() - 30.0, self.show_settings) {
+                self.show_settings = !self.show_settings;
+            }
+        });
+    }
+
     /// The first screen: stream or edit.
     pub(super) fn chooser(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
-            let r = ui.max_rect();
-            if ui.interact(r, ui.id().with("drag"), Sense::drag()).drag_started() {
+        egui::TopBottomPanel::top("home-top").show_separator_line(false).frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(14, 7))).show(ctx, |ui| {
+            if ui.interact(ui.max_rect(), ui.id().with("titlebar"), Sense::drag()).drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            ui.horizontal(|ui| match theme::traffic_lights(ui) {
-                Some(Light::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                Some(Light::Minimize) => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                _ => {}
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                match theme::traffic_lights(ui) {
+                    Some(Light::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Some(Light::Minimize) => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                    Some(Light::Zoom) => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
+                    None => {}
+                }
+                ui.add_space(8.0);
+                wordmark(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.0).color(DIM));
+                });
             });
+        });
+        self.rail(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.max_rect();
             let p = ui.painter().clone();
-            p.text(r.center() - vec2(0.0, 170.0), egui::Align2::CENTER_CENTER, "What do you want to do?", egui::FontId::proportional(28.0), TEXT);
-            let card = |x: f32, title: &str, text: &str, color: Color32| {
-                let at = Rect::from_center_size(r.center() + vec2(x, 10.0), vec2(300.0, 230.0));
-                let response = ui.interact(at, ui.id().with(title), Sense::click());
-                p.rect(at, 22, white(if response.hovered() { 30 } else { 14 }), Stroke::new(1.0_f32, white(40)), StrokeKind::Inside);
-                p.circle_filled(at.center() - vec2(0.0, 48.0), 38.0, color);
-                p.circle_filled(at.center() - vec2(0.0, 48.0), 13.0, Color32::WHITE);
-                p.text(at.center() + vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(20.0), TEXT);
-                p.text(at.center() + vec2(0.0, 62.0), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), DIM);
-                response.clicked()
+            p.text(r.center() - vec2(0.0, 190.0), egui::Align2::CENTER_CENTER, "What do you want to do?", egui::FontId::proportional(28.0), TEXT);
+            p.text(r.center() - vec2(0.0, 156.0), egui::Align2::CENTER_CENTER, "You can switch any time from the left bar.", egui::FontId::proportional(13.5), DIM);
+            let w = ((r.width() - 90.0) / 2.0).min(360.0);
+            let mut card = |x: f32, g: Glyph, title: &str, text: &str, label: &str, fill: Color32| {
+                let at = Rect::from_min_size(r.center() + vec2(x, -110.0), vec2(w, 260.0));
+                p.rect(at, 10, theme::PANEL, Stroke::new(1.0_f32, theme::LINE), StrokeKind::Inside);
+                let icon = Rect::from_min_size(at.min + vec2(28.0, 28.0), vec2(52.0, 52.0));
+                p.rect_filled(icon, 9, ACCENT.gamma_multiply(0.14));
+                glyph(&p, icon.center(), g, 1.4, ACCENT);
+                p.text(at.min + vec2(28.0, 110.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(21.0), TEXT);
+                let galley = p.layout(text.to_owned(), egui::FontId::proportional(13.5), DIM, w - 56.0);
+                p.galley(at.min + vec2(28.0, 134.0), galley, DIM);
+                let place = Rect::from_min_size(pos2(at.left() + 28.0, at.bottom() - 62.0), vec2(w - 56.0, 34.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(title));
+                theme::capsule(&mut child, Icon::None, label, fill, place.width()).clicked()
             };
-            let stream = card(-165.0, "Record / Live stream", "Scenes, sources, Twitch and YouTube", RED);
-            let edit = card(165.0, "Edit videos", "Cut, color, titles, music, export", BLUE);
+            let stream = card(-w - 15.0, Glyph::Stream, "Record or stream", "Set up scenes and sources, then record or go live to Twitch and YouTube.", "Open studio", ACCENT);
+            let edit = card(15.0, Glyph::Edit, "Edit videos", "Cut, trim, add titles, filters, transitions and music, then export.", "Open editor", theme::RAISED);
             if stream {
                 self.phase = Phase::Main;
             }
             if edit {
-                if self.editor.is_none() {
-                    self.editor = Some(Editor::new(ctx));
-                }
-                self.phase = Phase::Edit;
+                self.open_editor(ctx);
             }
             if matches!(*self.updater.lock().unwrap(), update::State::Ready { .. }) {
-                let at = Rect::from_center_size(r.center() + vec2(0.0, 180.0), vec2(150.0, 34.0));
+                let at = Rect::from_center_size(r.center() + vec2(0.0, 185.0), vec2(150.0, 34.0));
                 if ui.put(at, egui::Button::new("Update ready")).clicked() {
                     self.installing = Some(3);
                     self.phase = Phase::Loading;
@@ -757,13 +965,27 @@ impl App {
         });
     }
 
-    pub(super) fn edit(&mut self, ctx: &egui::Context, c: &Config) {
+    pub(super) fn edit(&mut self, ctx: &egui::Context, c: &mut Config) {
         let ffmpeg = self.ffmpeg.clone();
-        if let Some(editor) = &mut self.editor {
-            if editor.show(ctx, ffmpeg.as_deref(), &c.encoder) {
-                editor.pause();
-                self.phase = Phase::Choose;
-            }
+        let ffmpeg = ffmpeg.as_deref();
+        // The editor is taken out while it draws so the rail can be used alongside it.
+        let Some(mut editor) = self.editor.take() else { return };
+        panels::sync(&mut c.edit_layout, &EDIT_PANELS);
+        let home = editor.show(ctx, ffmpeg, &c.encoder, &mut c.edit_layout, &mut c.lock_layout, |ctx| self.rail(ctx));
+        if home || self.phase != Phase::Edit {
+            editor.pause();
         }
+        if home {
+            self.phase = Phase::Choose;
+        }
+        self.editor = Some(editor);
     }
 }
+
+const EDIT_PANELS: [panels::Spec; 5] = [
+    panels::Spec { id: "media", title: "Media", at: [0.0, 0.0, 0.2, 0.4], open: true },
+    panels::Spec { id: "project", title: "Project and music", at: [0.0, 0.4, 0.2, 0.22], open: true },
+    panels::Spec { id: "preview", title: "Preview", at: [0.2, 0.0, 0.55, 0.62], open: true },
+    panels::Spec { id: "clip", title: "Clip", at: [0.75, 0.0, 0.25, 0.62], open: true },
+    panels::Spec { id: "timeline", title: "Timeline", at: [0.0, 0.62, 1.0, 0.38], open: true },
+];

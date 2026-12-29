@@ -1,15 +1,22 @@
-//! A dark "liquid glass" look: translucent floating panels over a soft wallpaper.
+//! The "Pro Studio" look: flat charcoal panels with an ember accent.
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Margin, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui};
 
-pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(255, 106, 61);
+/// Text on top of the accent colour.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(25, 10, 4);
+pub const BG: Color32 = Color32::from_rgb(14, 15, 17);
+pub const BAR: Color32 = Color32::from_rgb(20, 21, 24);
+pub const PANEL: Color32 = Color32::from_rgb(23, 24, 27);
+pub const LINE: Color32 = Color32::from_rgb(38, 40, 45);
+pub const RAISED: Color32 = Color32::from_rgb(38, 40, 45);
 pub const RED: Color32 = Color32::from_rgb(255, 69, 58);
 pub const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 pub const YELLOW: Color32 = Color32::from_rgb(255, 214, 10);
-pub const TEXT: Color32 = Color32::from_rgb(242, 242, 247);
-pub const DIM: Color32 = Color32::from_rgb(160, 162, 178);
+pub const TEXT: Color32 = Color32::from_rgb(232, 232, 234);
+pub const DIM: Color32 = Color32::from_rgb(139, 143, 152);
 
 pub fn white(alpha: u8) -> Color32 {
-    Color32::from_white_alpha(alpha)
+    Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -24,25 +31,25 @@ pub fn install(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.override_text_color = Some(TEXT);
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = Color32::from_rgb(36, 36, 48);
-    v.window_stroke = Stroke::new(1.0_f32, white(30));
-    v.window_corner_radius = CornerRadius::same(22);
-    v.menu_corner_radius = CornerRadius::same(14);
+    v.window_fill = PANEL;
+    v.window_stroke = Stroke::new(1.0_f32, LINE);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
     v.extreme_bg_color = Color32::from_black_alpha(80);
-    v.selection.bg_fill = BLUE;
+    v.selection.bg_fill = Color32::from_rgb(130, 56, 34);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.hyperlink_color = Color32::from_rgb(100, 180, 255);
+    v.hyperlink_color = ACCENT;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(10);
+        w.corner_radius = CornerRadius::same(6);
         w.bg_stroke = Stroke::new(1.0_f32, white(14));
         w.expansion = 0.0;
     }
-    v.widgets.inactive.weak_bg_fill = white(18);
-    v.widgets.inactive.bg_fill = white(28);
-    v.widgets.hovered.weak_bg_fill = white(34);
-    v.widgets.hovered.bg_fill = white(44);
-    v.widgets.active.weak_bg_fill = white(52);
-    v.widgets.active.bg_fill = white(60);
+    v.widgets.inactive.weak_bg_fill = RAISED;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(52, 54, 61);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(50, 52, 59);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(64, 67, 75);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(62, 65, 73);
+    v.widgets.active.bg_fill = Color32::from_rgb(74, 77, 86);
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(8.0, 8.0);
@@ -53,55 +60,24 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
-/// Base gradient with a few large, soft colour glows.
+/// The flat window background.
 pub fn wallpaper(ctx: &egui::Context) {
-    let r = ctx.screen_rect();
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    let mut mesh = egui::Mesh::default();
-    for (p, c) in [
-        (r.left_top(), Color32::from_rgb(28, 30, 58)),
-        (r.right_top(), Color32::from_rgb(46, 27, 56)),
-        (r.right_bottom(), Color32::from_rgb(18, 40, 56)),
-        (r.left_bottom(), Color32::from_rgb(16, 18, 30)),
-    ] {
-        mesh.colored_vertex(p, c);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
-    for (x, y, radius, color) in [
-        (0.12, 0.08, 0.42, Color32::from_rgb(70, 90, 255)),
-        (0.86, 0.14, 0.36, Color32::from_rgb(255, 70, 150)),
-        (0.62, 1.02, 0.46, Color32::from_rgb(0, 170, 210)),
-    ] {
-        let center = pos2(r.left() + r.width() * x, r.top() + r.height() * y);
-        let radius = r.width() * radius;
-        let mut glow = egui::Mesh::default();
-        glow.colored_vertex(center, color.gamma_multiply(0.30));
-        const N: u32 = 48;
-        for i in 0..N {
-            let a = i as f32 / N as f32 * std::f32::consts::TAU;
-            glow.colored_vertex(center + vec2(a.cos(), a.sin()) * radius, Color32::TRANSPARENT);
-        }
-        for i in 0..N {
-            glow.add_triangle(0, 1 + i, 1 + (i + 1) % N);
-        }
-        painter.add(Shape::mesh(glow));
-    }
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.screen_rect(), 0, BG);
 }
 
+/// A floating box: pop-up windows.
 pub fn glass() -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(34, 34, 48, 168))
-        .stroke(Stroke::new(1.0_f32, white(28)))
-        .corner_radius(20)
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(10)
         .inner_margin(Margin::same(14))
-        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(70) })
+        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(130) })
 }
 
 /// A lighter card inside a panel.
 pub fn card() -> egui::Frame {
-    egui::Frame::new().fill(white(10)).stroke(Stroke::new(1.0_f32, white(14))).corner_radius(14).inner_margin(Margin::same(12))
+    egui::Frame::new().fill(Color32::from_rgb(29, 30, 34)).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(8).inner_margin(Margin::same(10))
 }
 
 pub fn heading(ui: &mut Ui, text: &str) {
@@ -124,8 +100,9 @@ pub fn capsule(ui: &mut Ui, icon: Icon, text: &str, fill: Color32, width: f32) -
     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
     let fill = if response.hovered() { fill.lerp_to_gamma(Color32::WHITE, 0.10) } else { fill };
     let p = ui.painter();
-    p.rect(rect, 17, fill, Stroke::new(1.0_f32, white(34)), StrokeKind::Inside);
-    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(14.0), Color32::WHITE);
+    p.rect(rect, 6, fill, Stroke::new(1.0_f32, white(14)), StrokeKind::Inside);
+    let ink = if fill.r() > 230 && fill.g() > 80 && fill.b() < 110 { ON_ACCENT } else { Color32::WHITE };
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(14.0), ink);
     let icon_w = if matches!(icon, Icon::None) { 0.0 } else { 18.0 };
     let left = rect.center().x - (galley.size().x + icon_w) / 2.0;
     let c = pos2(left + 5.0, rect.center().y);
@@ -135,13 +112,13 @@ pub fn capsule(ui: &mut Ui, icon: Icon, text: &str, fill: Color32, width: f32) -
             p.circle_filled(c, 5.5, RED);
         }
         Icon::Stop => {
-            p.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 2, Color32::WHITE);
+            p.rect_filled(Rect::from_center_size(c, vec2(10.0, 10.0)), 2, ink);
         }
         Icon::Play => {
-            p.add(Shape::convex_polygon(vec![c + vec2(-4.0, -6.0), c + vec2(6.0, 0.0), c + vec2(-4.0, 6.0)], Color32::WHITE, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![c + vec2(-4.0, -6.0), c + vec2(6.0, 0.0), c + vec2(-4.0, 6.0)], ink, Stroke::NONE));
         }
     }
-    p.galley(pos2(left + icon_w, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+    p.galley(pos2(left + icon_w, rect.center().y - galley.size().y / 2.0), galley, ink);
     response
 }
 
@@ -153,7 +130,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         response.mark_changed();
     }
     let t = ui.ctx().animate_bool(response.id, *on);
-    ui.painter().rect_filled(rect, 11, white(45).lerp_to_gamma(GREEN, t));
+    ui.painter().rect_filled(rect, 11, white(45).lerp_to_gamma(ACCENT, t));
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     ui.painter().circle_filled(pos2(x, rect.center().y), 9.0, Color32::WHITE);
     response
@@ -162,7 +139,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
 /// A row of choices in one rounded track.
 pub fn segmented(ui: &mut Ui, selected: &mut usize, names: &[&str]) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().rect_filled(rect, 15, Color32::from_black_alpha(70));
+    ui.painter().rect_filled(rect, 6, Color32::from_black_alpha(70));
     let w = rect.width() / names.len() as f32;
     for (i, name) in names.iter().enumerate() {
         let part = Rect::from_min_size(rect.min + vec2(w * i as f32, 0.0), vec2(w, rect.height())).shrink(3.0);
@@ -172,7 +149,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, names: &[&str]) {
         }
         let on = *selected == i;
         if on {
-            ui.painter().rect_filled(part, 12, white(42));
+            ui.painter().rect_filled(part, 5, white(42));
         }
         let color = if on || response.hovered() { TEXT } else { DIM };
         ui.painter().text(part.center(), egui::Align2::CENTER_CENTER, *name, FontId::proportional(12.5), color);

@@ -108,8 +108,6 @@ impl App {
     pub(super) fn enter_main(&mut self, ctx: &egui::Context) {
         self.phase = Phase::Choose;
         self.music = None;
-        self.dock = 0;
-        self.tab = 0;
         set_window(ctx, vec2(1360.0, 840.0), vec2(1180.0, 720.0));
     }
 
@@ -175,7 +173,7 @@ impl App {
             LAST_STEP => "Start Streaming",
             _ => "Continue",
         };
-        if theme::capsule(&mut right, Icon::None, label, BLUE, 150.0).clicked() {
+        if theme::capsule(&mut right, Icon::None, label, ACCENT, 150.0).clicked() {
             if self.step == LAST_STEP {
                 c.setup_done = true;
                 self.enter_main(ctx);
@@ -213,7 +211,7 @@ impl App {
                 } else if self.download.is_some() {
                     ui.add(egui::Spinner::new().size(34.0));
                     ui.label("Downloading, about 200 MB. You can keep going.");
-                } else if theme::capsule(ui, Icon::None, "Install FFmpeg", BLUE, 180.0).clicked() {
+                } else if theme::capsule(ui, Icon::None, "Install FFmpeg", ACCENT, 180.0).clicked() {
                     self.install_ffmpeg();
                 }
                 if let Some((text, color, _)) = &self.message {
@@ -239,7 +237,7 @@ impl App {
                         for (i, m) in monitors.iter().enumerate() {
                             let kind = Kind::Display { x: m.x, y: m.y, w: m.w, h: m.h };
                             let chosen = c.scenes[0].sources.iter().any(|s| s.kind == kind);
-                            if theme::capsule(ui, Icon::None, &format!("Display {}", i + 1), if chosen { BLUE } else { white(22) }, 150.0).clicked() {
+                            if theme::capsule(ui, Icon::None, &format!("Display {}", i + 1), if chosen { ACCENT } else { white(22) }, 150.0).clicked() {
                                 self.choose_display(c, kind);
                             }
                         }
@@ -272,7 +270,7 @@ impl App {
                         ] {
                             let (rect, response) = ui.allocate_exact_size(vec2(188.0, 150.0), Sense::click());
                             let on = c.width == w && c.fps == fps && c.video_kbps == kbps;
-                            let stroke = if on { Stroke::new(2.5_f32, BLUE) } else { Stroke::new(1.0_f32, white(26)) };
+                            let stroke = if on { Stroke::new(2.5_f32, ACCENT) } else { Stroke::new(1.0_f32, white(26)) };
                             let p = ui.painter();
                             p.rect(rect, 16, white(if response.hovered() { 24 } else { 10 }), stroke, StrokeKind::Inside);
                             centered(p, rect.center() - vec2(0.0, 36.0), name, 22.0, TEXT);

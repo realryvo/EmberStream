@@ -5,8 +5,9 @@ use crate::update;
 use crate::health::{History, Sample, SECONDS};
 use crate::config::{AppAudio, AudioChannel, Config, Destination, Kind, Scene, Source};
 use crate::output::{Encoder, Endpoint, Health, Stream};
-use crate::theme::{self, caption, heading, white, Icon, Light, BLUE, DIM, GREEN, RED, TEXT, YELLOW};
+use crate::theme::{self, caption, heading, white, Icon, Light, ACCENT, DIM, GREEN, RED, TEXT, YELLOW};
 use crate::video::{self, Video};
+use crate::panels;
 use crate::{ffmpeg, win};
 use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, ViewportCommand};
 use std::collections::HashMap;
@@ -44,23 +45,22 @@ pub struct App {
     accounts: Accounts,
     preparing: Option<Receiver<Prepared>>,
     applied: Option<Receiver<String>>,
-    tab: usize,
-    /// Dock page: 0 sources, 1 audio, 2 add. `slide` eases towards it.
-    dock: usize,
+    /// The "Add source" window is open.
+    adding: bool,
+    /// A panel to open and bring forward.
+    reveal: Option<&'static str>,
     phase: Phase,
     launched: Instant,
     step: usize,
     step_since: Instant,
     music: Option<crate::music::Music>,
     restart_setup: bool,
-    slide: f32,
     thumbs: HashMap<u64, egui::TextureHandle>,
     windows: Vec<String>,
     apps: Vec<String>,
     detecting: Option<Receiver<&'static str>>,
     detected: Option<&'static str>,
     history: History,
-    show_health: bool,
     editor: Option<editor::Editor>,
     updater: update::Updater,
     /// True on the first start after installing an update.
@@ -116,22 +116,20 @@ impl App {
             accounts: Accounts::load(),
             preparing: None,
             applied: None,
-            tab: 0,
-            dock: 0,
+            adding: false,
+            reveal: None,
             phase: Phase::Loading,
             launched: Instant::now(),
             step: 0,
             step_since: Instant::now(),
             music: None,
             restart_setup: false,
-            slide: 0.0,
             thumbs: HashMap::new(),
             windows: vec![],
             apps: vec![],
             detecting: None,
             detected: None,
             history: History::default(),
-            show_health: false,
             editor: None,
             updater: update::start(),
             just_updated: std::env::args().any(|a| a == "--updated"),
@@ -191,11 +189,11 @@ impl App {
             }
         }
         if !problems.is_empty() {
-            self.tab = 2;
+            self.reveal = Some("destinations");
             return self.say(format!("Sign in or add a stream key for: {}", problems.join(", ")), YELLOW);
         }
         if ![&c.twitch, &c.youtube, &c.kick, &c.custom].iter().any(|d| d.enabled) {
-            self.tab = 2;
+            self.reveal = Some("destinations");
             return self.say("Turn on at least one destination.", YELLOW);
         }
         let (tx, rx) = channel();
@@ -350,7 +348,7 @@ impl App {
     fn toolbar(&mut self, ctx: &egui::Context, c: &mut Config) {
         egui::TopBottomPanel::top("top")
             .show_separator_line(false)
-            .frame(theme::glass().corner_radius(24).inner_margin(egui::Margin::symmetric(14, 7)).outer_margin(egui::Margin { left: 10, right: 10, top: 10, bottom: 5 }))
+            .frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(14, 7)))
             .show(ctx, |ui| {
                 // Dragging empty toolbar space moves the window.
                 let bar = ui.max_rect().with_max_y(ui.max_rect().top() + 34.0);
@@ -371,17 +369,15 @@ impl App {
                         None => {}
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new("EmberStream").size(16.0).strong());
-                    let idle = self.stream.is_none() && self.record.is_none() && self.preparing.is_none();
-                    if ui.add_enabled(idle, egui::Button::new("Home")).on_disabled_hover_text("Stop streaming and recording first").clicked() {
-                        self.phase = Phase::Choose;
-                    }
+                    wordmark(ui);
+                    ui.add_space(8.0);
+                    panels::menu(ui, &mut c.stream_layout, &STREAM_PANELS, &mut c.lock_layout);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (icon, label, fill) = match (&self.stream, &self.preparing) {
                             (Some(s), _) if s.encoder.is_stopping() => (Icon::None, "Stopping…".into(), RED),
                             (Some(s), _) => (Icon::Stop, format!("End  {}", timecode(s.encoder.started)), RED),
-                            (None, Some(_)) => (Icon::None, "Preparing…".into(), BLUE),
-                            (None, None) => (Icon::Play, "Go Live".into(), BLUE),
+                            (None, Some(_)) => (Icon::None, "Preparing…".into(), ACCENT),
+                            (None, None) => (Icon::Play, "GO LIVE".into(), ACCENT),
                         };
                         if theme::capsule(ui, icon, &label, fill, 140.0).clicked() {
                             self.toggle_stream(c);
@@ -391,12 +387,9 @@ impl App {
                             Some(o) => (Icon::Stop, format!("{}", timecode(o.started))),
                             None => (Icon::Record, "Record".into()),
                         };
-                        let fill = if self.record.is_some() { RED.gamma_multiply(0.6) } else { white(22) };
+                        let fill = if self.record.is_some() { RED.gamma_multiply(0.6) } else { theme::RAISED };
                         if theme::capsule(ui, icon, &label, fill, 118.0).clicked() {
                             self.toggle_record(c);
-                        }
-                        if theme::capsule(ui, Icon::None, "Settings", white(22), 92.0).clicked() {
-                            self.show_settings = !self.show_settings;
                         }
                         let update = self.updater.lock().unwrap().clone();
                         if let update::State::Ready { version, .. } = update {
@@ -459,25 +452,20 @@ impl App {
         self.history.update(late, bytes, backlog);
     }
 
-    fn health_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_health;
-        egui::Window::new("Stream health").open(&mut open).collapsible(false).resizable(false)
-            .frame(theme::glass().fill(Color32::from_rgb(36, 36, 50)).inner_margin(egui::Margin::same(18)))
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -36.0])
-            .show(ctx, |ui| {
-                let size = vec2(SECONDS as f32 * 5.0, 56.0);
-                let last = self.history.samples.back().copied().unwrap_or_default();
-                let graph = |ui: &mut egui::Ui, title: String, value: fn(&Sample) -> f32, floor: f32| {
-                    ui.label(RichText::new(title).size(12.0));
-                    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                    bars(ui, r, &self.history, value, floor);
-                };
-                graph(ui, format!("Late frames: {} now, {} total", last.late, self.history.total_late), |s| s.late as f32, 10.0);
-                graph(ui, format!("Bitrate: {:.0} kbps", last.kbps), |s| s.kbps, 1000.0);
-                graph(ui, format!("Upload queue: {:.0}% full", last.backlog * 100.0), |s| s.backlog * 100.0, 100.0);
-                ui.label(RichText::new("Last 60 seconds").size(11.0).color(DIM));
-            });
-        self.show_health = open;
+    fn health_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let size = vec2(ui.available_width(), 46.0);
+            let last = self.history.samples.back().copied().unwrap_or_default();
+            let graph = |ui: &mut egui::Ui, title: String, value: fn(&Sample) -> f32, floor: f32| {
+                ui.label(RichText::new(title).size(12.0));
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                bars(ui, r, &self.history, value, floor);
+            };
+            graph(ui, format!("Late frames: {} now, {} total", last.late, self.history.total_late), |s| s.late as f32, 10.0);
+            graph(ui, format!("Bitrate: {:.0} kbps", last.kbps), |s| s.kbps, 1000.0);
+            graph(ui, format!("Upload queue: {:.0}% full", last.backlog * 100.0), |s| s.backlog * 100.0, 100.0);
+            ui.label(RichText::new("Last 60 seconds, while live or recording").size(11.0).color(DIM));
+        });
     }
 
     fn status_bar(&mut self, ctx: &egui::Context, c: &Config) {
@@ -515,14 +503,14 @@ impl App {
                         let (r, response) = ui.allocate_exact_size(vec2(SECONDS as f32 * 2.0, 16.0), Sense::click());
                         bars(ui, r, &self.history, |s| s.late as f32, 10.0);
                         if response.on_hover_text("Late frames, last minute. Click for stream health.").clicked() {
-                            self.show_health = !self.show_health;
+                            self.reveal = Some("health");
                         }
                         let (text, color) = match self.history.problem() {
                             Some(p) => (p, YELLOW),
                             None => ("Healthy", GREEN),
                         };
                         if ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).clicked() {
-                            self.show_health = !self.show_health;
+                            self.reveal = Some("health");
                         }
                     }
                     ui.separator();
@@ -537,48 +525,43 @@ impl App {
             });
     }
 
-    fn scenes_panel(&mut self, ctx: &egui::Context, c: &mut Config) {
-        egui::SidePanel::left("scenes")
-            .exact_width(196.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 5, top: 5, bottom: 8 }))
-            .show(ctx, |ui| panel(ui, |ui| {
-                heading(ui, "Scenes");
-                for i in 0..c.scenes.len() {
-                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    let on = i == c.active;
-                    if on || response.hovered() {
-                        ui.painter().rect_filled(rect, 10, if on { BLUE } else { white(18) });
-                    }
-                    let font = egui::FontId::proportional(14.0);
-                    let name: String = c.scenes[i].name.chars().take(18).collect();
-                    ui.painter().text(rect.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, name, font.clone(), TEXT);
-                    if i < 9 {
-                        let color = if on { white(170) } else { DIM };
-                        ui.painter().text(rect.right_center() - vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font, color);
-                    }
-                    if response.clicked() {
-                        c.active = i;
-                        self.selected = None;
-                    }
+    fn scenes_panel(&mut self, ui: &mut egui::Ui, c: &mut Config) {
+        egui::ScrollArea::vertical().id_salt("scenes").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for i in 0..c.scenes.len() {
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                let on = i == c.active;
+                if on || response.hovered() {
+                    ui.painter().rect_filled(rect, 5, if on { ACCENT.gamma_multiply(0.14) } else { white(10) });
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("+ New").clicked() {
-                        c.scenes.push(Scene { name: format!("Scene {}", c.scenes.len() + 1), sources: vec![] });
-                        c.active = c.scenes.len() - 1;
-                    }
-                    if ui.add_enabled(c.scenes.len() > 1, egui::Button::new("Delete")).clicked() {
-                        c.scenes.remove(c.active);
-                        c.active = c.active.min(c.scenes.len() - 1);
-                    }
-                });
-                ui.add_space(8.0);
-                heading(ui, "Scene name");
-                let active = c.active;
-                ui.add(egui::TextEdit::singleline(&mut c.scenes[active].name).desired_width(f32::INFINITY));
-            }));
+                if on {
+                    ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1, ACCENT);
+                }
+                let p = ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0)).intersect(ui.clip_rect()));
+                let font = egui::FontId::proportional(13.5);
+                p.text(rect.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &c.scenes[i].name, font.clone(), TEXT);
+                if i < 9 {
+                    p.text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font, DIM);
+                }
+                if response.clicked() {
+                    c.active = i;
+                    self.selected = None;
+                }
+            }
+            ui.add_space(4.0);
+            let active = c.active;
+            ui.add(egui::TextEdit::singleline(&mut c.scenes[active].name).desired_width(f32::INFINITY)).on_hover_text("Rename this scene");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("+ New").clicked() {
+                    c.scenes.push(Scene { name: format!("Scene {}", c.scenes.len() + 1), sources: vec![] });
+                    c.active = c.scenes.len() - 1;
+                }
+                if ui.add_enabled(c.scenes.len() > 1, egui::Button::new("Delete")).clicked() {
+                    c.scenes.remove(c.active);
+                    c.active = c.active.min(c.scenes.len() - 1);
+                }
+            });
+        });
     }
 
     fn add_source(&mut self, c: &mut Config, name: String, kind: Kind) {
@@ -595,12 +578,12 @@ impl App {
         let active = c.active;
         c.scenes[active].sources.push(Source { id, name, kind, x, y, w, h, visible: true, opacity: 1.0, volume: 1.0, muted: false });
         self.selected = Some(id);
-        self.tab = 0;
-        self.dock = 0;
+        self.adding = false;
+        self.reveal = Some("source");
     }
 
-    /// One live card per source, front-most first.
-    fn source_cards(&mut self, ui: &mut egui::Ui, c: &mut Config) {
+    /// One live row per source, front-most first.
+    fn source_list(&mut self, ui: &mut egui::Ui, c: &mut Config) {
         let errors = {
             let mut v = self.video.lock().unwrap();
             for (id, t) in v.thumbs.drain() {
@@ -615,54 +598,55 @@ impl App {
             }
             v.errors.clone()
         };
+        if theme::capsule(ui, Icon::None, "+ Add source", theme::RAISED, ui.available_width()).clicked() {
+            self.open_add();
+        }
         let active = c.active;
-        egui::ScrollArea::horizontal().id_salt("cards").auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for s in c.scenes[active].sources.iter_mut().rev() {
-                    let (rect, response) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
-                    let selected = self.selected == Some(s.id);
-                    let picture = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(CARD_W - 12.0, 90.0));
-                    let p = ui.painter();
-                    let stroke = if selected { Stroke::new(2.0_f32, BLUE) } else { Stroke::new(1.0_f32, white(if response.hovered() { 60 } else { 20 })) };
-                    p.rect(rect, 14, white(if response.hovered() { 20 } else { 10 }), stroke, StrokeKind::Inside);
-                    p.rect_filled(picture, 9, Color32::from_black_alpha(170));
-                    match self.thumbs.get(&s.id).filter(|_| s.visible) {
-                        Some(t) => {
-                            let size = t.size_vec2();
-                            let fit = (picture.width() / size.x).min(picture.height() / size.y);
-                            let area = Rect::from_center_size(picture.center(), size * fit);
-                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                            p.add(egui::epaint::RectShape::filled(area, 7, Color32::WHITE).with_texture(t.id(), uv));
-                        }
-                        None => {
-                            let text = if !s.visible { "Hidden" } else if errors.contains_key(&s.id) { "No signal" } else { "Starting…" };
-                            p.text(picture.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), DIM);
-                        }
+        egui::ScrollArea::vertical().id_salt("sources").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for s in c.scenes[active].sources.iter_mut().rev() {
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                let selected = self.selected == Some(s.id);
+                let p = ui.painter().clone();
+                if selected || response.hovered() {
+                    p.rect_filled(rect, 5, if selected { ACCENT.gamma_multiply(0.14) } else { white(10) });
+                }
+                if selected {
+                    p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1, ACCENT);
+                }
+                let picture = Rect::from_min_size(rect.min + vec2(8.0, 4.0), vec2(72.0, 42.0));
+                p.rect_filled(picture, 4, Color32::BLACK);
+                match self.thumbs.get(&s.id).filter(|_| s.visible) {
+                    Some(t) => {
+                        let size = t.size_vec2();
+                        let fit = (picture.width() / size.x).min(picture.height() / size.y);
+                        let area = Rect::from_center_size(picture.center(), size * fit);
+                        p.image(t.id(), area, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
-                    let name: String = s.name.chars().take(14).collect();
-                    let label = pos2(rect.left() + 10.0, rect.bottom() - 16.0);
-                    p.text(label, egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), TEXT);
-                    if let Some(e) = errors.get(&s.id) {
-                        p.circle_filled(picture.right_top() + vec2(-9.0, 9.0), 5.0, YELLOW);
-                        response.clone().on_hover_text(e);
-                    }
-                    let switch = Rect::from_min_size(pos2(rect.right() - 46.0, rect.bottom() - 27.0), vec2(38.0, 22.0));
-                    let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(switch).id_salt(("show", s.id)));
-                    theme::toggle(&mut corner, &mut s.visible).on_hover_text("Show / hide");
-                    if response.clicked() {
-                        self.selected = Some(s.id);
-                        self.tab = 0;
+                    None => {
+                        let text = if !s.visible { "Hidden" } else if errors.contains_key(&s.id) { "No signal" } else { "Starting…" };
+                        p.text(picture.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(10.5), DIM);
                     }
                 }
-                if add_card(ui, "+", "Add source") {
-                    self.open_add();
+                let text = Rect::from_min_max(pos2(picture.right() + 8.0, rect.top()), pos2(rect.right() - 46.0, rect.bottom()));
+                p.with_clip_rect(text.intersect(ui.clip_rect())).text(text.left_center(), egui::Align2::LEFT_CENTER, &s.name, egui::FontId::proportional(13.0), TEXT);
+                if let Some(e) = errors.get(&s.id) {
+                    p.circle_filled(picture.right_top() + vec2(-6.0, 6.0), 4.0, YELLOW);
+                    response.clone().on_hover_text(e);
                 }
-            });
+                let switch = Rect::from_min_size(pos2(rect.right() - 42.0, rect.center().y - 11.0), vec2(38.0, 22.0));
+                let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(switch).id_salt(("show", s.id)));
+                theme::toggle(&mut corner, &mut s.visible).on_hover_text("Show / hide");
+                if response.clicked() {
+                    self.selected = Some(s.id);
+                    self.reveal = Some("source");
+                }
+            }
         });
     }
 
     fn open_add(&mut self) {
-        self.dock = 2;
+        self.adding = true;
         self.windows = win::windows();
         self.apps = appaudio::list();
         self.refresh_cameras();
@@ -671,8 +655,8 @@ impl App {
     /// Everything that can be added, as cards.
     fn add_cards(&mut self, ui: &mut egui::Ui, c: &mut Config) {
         let mut new: Option<(String, Kind)> = None;
-        egui::ScrollArea::horizontal().id_salt("add").auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal(|ui| {
+        egui::ScrollArea::vertical().id_salt("add").max_height((ui.ctx().screen_rect().height() - 160.0).max(200.0)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (i, m) in win::monitors().iter().enumerate() {
                     if add_card(ui, "Screen", &format!("Display {} · {}×{}", i + 1, m.w, m.h)) {
                         new = Some((format!("Display {}", i + 1), Kind::Display { x: m.x, y: m.y, w: m.w, h: m.h }));
@@ -692,7 +676,8 @@ impl App {
                         c.next_id += 1;
                         c.app_audio.push(AppAudio { id, exe: exe.clone(), volume: 1.0, muted: false });
                         // Show the new channel in the mixer.
-                        self.dock = 1;
+                        self.adding = false;
+                        self.reveal = Some("mixer");
                     }
                 }
                 if add_card(ui, "Video file", "MP4, MKV, MOV…") {
@@ -730,7 +715,7 @@ impl App {
                 let sources = &mut c.scenes[active].sources;
                 let mut swap = None;
                 let Some(i) = sources.iter().position(|s| Some(s.id) == self.selected) else {
-                    ui.label(RichText::new("Pick a source card below to edit it.\nDrag it in the preview to move it;\ndrag the blue corner to resize.").color(DIM));
+                    caption(ui, "Pick a source to edit it. Drag it in the preview to move it; drag the orange corner to resize.", DIM);
                     return;
                 };
                 let mut delete = false;
@@ -881,7 +866,7 @@ impl App {
         heading(ui, "Tags (Twitch, comma separated)");
         ui.add(egui::TextEdit::singleline(&mut c.meta.tags).desired_width(wide));
         ui.add_space(6.0);
-        if theme::capsule(ui, Icon::None, "Update details now", BLUE, ui.available_width()).clicked() {
+        if theme::capsule(ui, Icon::None, "Update details now", ACCENT, ui.available_width()).clicked() {
             let (tx, rx) = channel();
             self.accounts.apply_details(c, tx);
             self.applied = Some(rx);
@@ -979,67 +964,53 @@ impl App {
         });
     }
 
-    fn inspector(&mut self, ctx: &egui::Context, c: &mut Config) {
-        egui::SidePanel::right("inspector")
-            .exact_width(318.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 5, right: 10, top: 5, bottom: 8 }))
-            .show(ctx, |ui| panel(ui, |ui| {
-                theme::segmented(ui, &mut self.tab, &["Source", "Details", "Stream to"]);
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-                    0 => self.sources_tab(ui, c),
-                    1 => self.details_tab(ui, c),
-                    _ => self.destinations_tab(ui, c),
-                });
-            }));
+    fn add_window(&mut self, ctx: &egui::Context, c: &mut Config) {
+        if !self.adding {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Add source").open(&mut open).collapsible(false).resizable(false)
+            .frame(theme::glass()).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width((CARD_W + 8.0) * 4.0);
+                self.add_cards(ui, c);
+            });
+        self.adding &= open;
     }
 
-    fn dock(&mut self, ctx: &egui::Context, c: &mut Config) {
-        egui::TopBottomPanel::bottom("dock")
-            .show_separator_line(false)
-            .frame(theme::glass().outer_margin(egui::Margin { left: 5, right: 5, top: 5, bottom: 8 }))
-            .show(ctx, |ui| {
-                let before = self.dock;
-                ui.allocate_ui(vec2(270.0, 30.0), |ui| {
-                    ui.set_width(270.0);
-                    theme::segmented(ui, &mut self.dock, &["Sources", "Audio", "Add"]);
-                });
-                if self.dock == 2 && before != 2 {
-                    self.open_add();
-                }
-                // Ease towards the chosen page.
-                let dt = ctx.input(|i| i.stable_dt).min(0.05);
-                let target = self.dock as f32;
-                self.slide += (target - self.slide) * (1.0 - (-dt * 14.0).exp());
-                if (target - self.slide).abs() < 0.002 {
-                    self.slide = target;
-                } else {
-                    ctx.request_repaint();
-                }
-                let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), CARD_H + 8.0), Sense::hover());
-                for page in 0..3 {
-                    let offset = page as f32 - self.slide;
-                    if offset.abs() >= 0.999 {
-                        continue;
-                    }
-                    let place = area.translate(vec2(offset * (area.width() + 30.0), 0.0));
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(("page", page)));
-                    child.set_clip_rect(area.intersect(ui.clip_rect()));
-                    match page {
-                        0 => self.source_cards(&mut child, c),
-                        1 => self.mixer(&mut child, c),
-                        _ => self.add_cards(&mut child, c),
-                    }
+    /// The panels of the stream screen.
+    fn workspace(&mut self, ctx: &egui::Context, c: &mut Config) {
+        panels::sync(&mut c.stream_layout, &STREAM_PANELS);
+        if let Some(id) = self.reveal.take() {
+            panels::reveal(&mut c.stream_layout, id);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(4))).show(ctx, |ui| {
+            let area = ui.available_rect_before_wrap();
+            // The layout is edited while the panels draw, so keep it apart from the settings.
+            let mut layout = std::mem::take(&mut c.stream_layout);
+            let locked = c.lock_layout;
+            panels::show(ui, area, &mut layout, &STREAM_PANELS, locked, |ui, id| {
+                let scroll = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| add(ui));
+                };
+                match id {
+                    "preview" => self.preview(ui, c),
+                    "scenes" => self.scenes_panel(ui, c),
+                    "sources" => self.source_list(ui, c),
+                    "mixer" => self.mixer(ui, c),
+                    "source" => scroll(ui, &mut |ui| self.sources_tab(ui, c)),
+                    "details" => scroll(ui, &mut |ui| self.details_tab(ui, c)),
+                    "destinations" => scroll(ui, &mut |ui| self.destinations_tab(ui, c)),
+                    _ => self.health_panel(ui),
                 }
             });
+            c.stream_layout = layout;
+        });
     }
 
     fn mixer(&mut self, ui: &mut egui::Ui, c: &mut Config) {
-            egui::ScrollArea::vertical().id_salt("mixer").auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
+        egui::ScrollArea::vertical().id_salt("mixer").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
             let (outputs, inputs, levels, errors) = {
                 let a = self.audio.lock().unwrap();
                 (a.outputs.clone(), a.inputs.clone(), a.levels, a.errors.clone())
@@ -1047,46 +1018,41 @@ impl App {
             let rows: [(&str, &mut AudioChannel, Vec<String>); 2] = [("Desktop", &mut c.desktop, outputs), ("Mic", &mut c.mic, inputs)];
             for (i, (name, ch, devices)) in rows.into_iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.add_sized([58.0, 20.0], egui::Label::new(name));
+                    ui.add_sized([52.0, 20.0], egui::Label::new(name));
                     if let Some(e) = &errors[i] {
                         ui.label(RichText::new("!").strong().color(YELLOW)).on_hover_text(e);
                     }
                     let shown = match ch.device.as_str() {
                         "" => "Default".to_string(),
                         "off" => "Off".to_string(),
-                        d => d.chars().take(20).collect(),
+                        d => d.to_string(),
                     };
-                    egui::ComboBox::from_id_salt(name).width(140.0).selected_text(shown).show_ui(ui, |ui| {
+                    let width = (ui.available_width() - 56.0).clamp(60.0, 220.0);
+                    egui::ComboBox::from_id_salt(name).width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
                         ui.selectable_value(&mut ch.device, String::new(), "Default");
                         ui.selectable_value(&mut ch.device, "off".into(), "Off");
                         for d in devices {
                             ui.selectable_value(&mut ch.device, d.clone(), d);
                         }
                     });
-                    let mut heard = !ch.muted;
-                    theme::toggle(ui, &mut heard).on_hover_text("Mute / unmute");
-                    ch.muted = !heard;
-                    ui.spacing_mut().slider_width = 100.0;
-                    ui.add(egui::Slider::new(&mut ch.volume, 0.0..=2.0).show_value(false));
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.0), 9.0), Sense::hover());
-                    meter(ui, r, levels[i]);
+                    heard_toggle(ui, &mut ch.muted);
                 });
+                volume_line(ui, &mut ch.volume, levels[i]);
             }
-            ui.horizontal(|ui| {
-                ui.add_space(66.0);
+            ui.horizontal_wrapped(|ui| {
                 let f = &mut c.mic_filter;
                 theme::toggle(ui, &mut f.suppress);
                 ui.label(RichText::new("Noise suppression").size(12.0));
-                ui.add_space(14.0);
                 theme::toggle(ui, &mut f.gate);
                 ui.label(RichText::new("Noise gate").size(12.0));
                 if f.gate {
+                    ui.spacing_mut().slider_width = 90.0;
                     ui.add(egui::Slider::new(&mut f.gate_db, -70.0..=-20.0).suffix(" dB").fixed_decimals(0))
                         .on_hover_text("Quieter than this is silenced. Raise it until typing stops getting through.");
                 }
             });
             self.app_rows(ui, c);
-            });
+        });
     }
 
     fn app_rows(&mut self, ui: &mut egui::Ui, c: &mut Config) {
@@ -1094,33 +1060,28 @@ impl App {
         let mut remove = None;
         for (i, app) in c.app_audio.iter_mut().enumerate() {
             let (level, status) = live.get(&app.id).cloned().unwrap_or_default();
+            ui.separator();
             ui.horizontal(|ui| {
-                let name: String = app_name(&app.exe).chars().take(8).collect();
-                ui.add_sized([58.0, 20.0], egui::Label::new(name).truncate()).on_hover_text(&app.exe);
-                let (state, color) = match status.as_str() {
-                    "" => ("App audio", DIM),
-                    s => (s, YELLOW),
-                };
-                ui.add_sized([151.0, 20.0], egui::Label::new(RichText::new(state).size(12.0).color(color)).truncate()).on_hover_text(state);
-                let mut heard = !app.muted;
-                theme::toggle(ui, &mut heard).on_hover_text("Mute / unmute");
-                app.muted = !heard;
-                ui.spacing_mut().slider_width = 100.0;
-                ui.add(egui::Slider::new(&mut app.volume, 0.0..=2.0).show_value(false));
-                let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 80.0).max(40.0), 9.0), Sense::hover());
-                meter(ui, r, level);
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(i);
-                }
+                ui.label(app_name(&app.exe)).on_hover_text(&app.exe);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    heard_toggle(ui, &mut app.muted);
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    if !status.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&status).size(11.5).color(YELLOW)).truncate()).on_hover_text(&status);
+                    }
+                });
             });
+            volume_line(ui, &mut app.volume, level);
         }
         if let Some(i) = remove {
             c.app_audio.remove(i);
         }
         let active = c.active;
         if c.scenes[active].sources.iter().any(|s| s.visible && matches!(s.kind, Kind::Video { .. })) {
+            ui.separator();
             ui.horizontal(|ui| {
-                ui.add_space(66.0);
                 theme::toggle(ui, &mut c.monitor_video);
                 ui.label(RichText::new("Hear videos on my speakers").size(12.0));
             });
@@ -1128,19 +1089,12 @@ impl App {
         for s in c.scenes[active].sources.iter_mut().filter(|s| s.visible && matches!(s.kind, Kind::Video { .. })) {
             let level = live.get(&s.id).map_or(0.0, |l| l.0);
             ui.horizontal(|ui| {
-                let name: String = s.name.chars().take(8).collect();
-                ui.add_sized([58.0, 20.0], egui::Label::new(name).truncate()).on_hover_text(&s.name);
-                ui.add_sized([151.0, 20.0], egui::Label::new(RichText::new("Video file").size(12.0).color(DIM)));
-                let mut heard = !s.muted;
-                theme::toggle(ui, &mut heard).on_hover_text("Mute / unmute");
-                s.muted = !heard;
-                ui.spacing_mut().slider_width = 100.0;
-                ui.add(egui::Slider::new(&mut s.volume, 0.0..=2.0).show_value(false));
-                let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 80.0).max(40.0), 9.0), Sense::hover());
-                meter(ui, r, level);
+                ui.label(&s.name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| heard_toggle(ui, &mut s.muted));
             });
+            volume_line(ui, &mut s.volume, level);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if matches!(self.phase, setup::Phase::Main) && ui.button("+ App audio").clicked() {
                 self.open_add();
             }
@@ -1154,27 +1108,26 @@ impl App {
         });
     }
 
-    fn preview(&mut self, ctx: &egui::Context, c: &mut Config) {
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8))).show(ctx, |ui| {
+    fn preview(&mut self, ui: &mut egui::Ui, c: &mut Config) {
             self.update_preview(ui.ctx());
             let avail = ui.available_rect_before_wrap();
             let scale = (avail.width() / c.width as f32).min(avail.height() / c.height as f32);
             let rect = Rect::from_center_size(avail.center(), vec2(c.width as f32, c.height as f32) * scale);
             let response = ui.allocate_rect(rect, Sense::click_and_drag());
             let painter = ui.painter_at(avail);
-            painter.rect_filled(rect, 14, Color32::BLACK);
+            painter.rect_filled(rect, 4, Color32::BLACK);
             if let Some(t) = &self.texture {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                painter.add(egui::epaint::RectShape::filled(rect, 14, Color32::WHITE).with_texture(t.id(), uv));
+                painter.add(egui::epaint::RectShape::filled(rect, 4, Color32::WHITE).with_texture(t.id(), uv));
             }
             let border = if self.stream.is_some() { RED } else { white(40) };
             let width = if self.stream.is_some() { 2.5_f32 } else { 1.0 };
-            painter.rect_stroke(rect, 14, Stroke::new(width, border), StrokeKind::Outside);
+            painter.rect_stroke(rect, 4, Stroke::new(width, border), StrokeKind::Outside);
 
             let active = c.active;
             let sources = &mut c.scenes[active].sources;
             if sources.is_empty() {
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Empty scene. Click the “Add source” card below.", egui::FontId::proportional(15.0), DIM);
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Empty scene. Press “+ Add source”.", egui::FontId::proportional(15.0), DIM);
             }
             let to_screen = |s: &Source| Rect::from_min_size(rect.min + vec2(s.x as f32, s.y as f32) * scale, vec2(s.w as f32, s.h as f32) * scale);
 
@@ -1224,17 +1177,16 @@ impl App {
             }
             if let Some(s) = sources.iter().find(|s| Some(s.id) == self.selected) {
                 let r = to_screen(s);
-                painter.rect_stroke(r, 2, Stroke::new(1.5_f32, BLUE), StrokeKind::Middle);
+                painter.rect_stroke(r, 2, Stroke::new(1.5_f32, ACCENT), StrokeKind::Middle);
                 painter.circle_filled(r.right_bottom(), 7.0, Color32::WHITE);
-                painter.circle_filled(r.right_bottom(), 5.0, BLUE);
+                painter.circle_filled(r.right_bottom(), 5.0, ACCENT);
             }
-        });
     }
 
     fn settings(&mut self, ctx: &egui::Context, c: &mut Config) {
         let mut open = self.show_settings;
         let busy = self.stream.is_some() || self.record.is_some() || self.preparing.is_some();
-        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(430.0).frame(theme::glass().fill(Color32::from_rgb(36, 36, 50)).inner_margin(egui::Margin::same(20)))
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(430.0).frame(theme::glass().fill(theme::PANEL).inner_margin(egui::Margin::same(20)))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 heading(ui, "Sign-in setup (one time, see README)");
@@ -1347,8 +1299,10 @@ impl eframe::App for App {
         if away {
             if self.phase == Phase::Choose {
                 self.chooser(ctx);
+                self.settings(ctx, &mut c);
             } else {
-                self.edit(ctx, &c);
+                self.edit(ctx, &mut c);
+                self.settings(ctx, &mut c);
             }
             // Same as the end of a normal frame.
             resize_edges(ctx);
@@ -1381,13 +1335,11 @@ impl eframe::App for App {
         }
 
         self.toolbar(ctx, &mut c);
+        self.rail(ctx);
         self.status_bar(ctx, &c);
-        self.scenes_panel(ctx, &mut c);
-        self.inspector(ctx, &mut c);
-        self.dock(ctx, &mut c);
-        self.preview(ctx, &mut c);
+        self.workspace(ctx, &mut c);
+        self.add_window(ctx, &mut c);
         self.settings(ctx, &mut c);
-        self.health_window(ctx);
         if std::mem::take(&mut self.restart_setup) {
             self.start_setup(ctx);
         }
@@ -1408,8 +1360,43 @@ impl eframe::App for App {
 }
 
 /// The window has no system border, so handle resizing from the edges ourselves.
-const CARD_W: f32 = 172.0;
-const CARD_H: f32 = 128.0;
+const CARD_W: f32 = 150.0;
+const CARD_H: f32 = 96.0;
+
+const STREAM_PANELS: [panels::Spec; 8] = [
+    panels::Spec { id: "scenes", title: "Scenes", at: [0.0, 0.0, 0.19, 0.38], open: true },
+    panels::Spec { id: "sources", title: "Sources", at: [0.0, 0.38, 0.19, 0.62], open: true },
+    panels::Spec { id: "preview", title: "Preview", at: [0.19, 0.0, 0.56, 0.62], open: true },
+    panels::Spec { id: "mixer", title: "Audio mixer", at: [0.19, 0.62, 0.56, 0.38], open: true },
+    panels::Spec { id: "source", title: "Source properties", at: [0.75, 0.0, 0.25, 0.34], open: true },
+    panels::Spec { id: "details", title: "Stream details", at: [0.75, 0.34, 0.25, 0.33], open: true },
+    panels::Spec { id: "destinations", title: "Stream to", at: [0.75, 0.67, 0.25, 0.33], open: true },
+    panels::Spec { id: "health", title: "Stream health", at: [0.45, 0.30, 0.30, 0.45], open: false },
+];
+
+fn wordmark(ui: &mut egui::Ui) {
+    let mut job = egui::text::LayoutJob::default();
+    for (text, color) in [("Ember", TEXT), ("Stream", ACCENT)] {
+        job.append(text, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(16.0), color, ..Default::default() });
+    }
+    ui.label(job);
+}
+
+fn heard_toggle(ui: &mut egui::Ui, muted: &mut bool) {
+    let mut heard = !*muted;
+    theme::toggle(ui, &mut heard).on_hover_text("Mute / unmute");
+    *muted = !heard;
+}
+
+/// Volume slider and level meter filling one line.
+fn volume_line(ui: &mut egui::Ui, volume: &mut f32, level: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() * 0.4).clamp(50.0, 160.0);
+        ui.add(egui::Slider::new(volume, 0.0..=2.0).show_value(false));
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(30.0), 7.0), Sense::hover());
+        meter(ui, r, level);
+    });
+}
 
 fn meter(ui: &egui::Ui, r: Rect, level: f32) {
     ui.painter().rect_filled(r, 5, Color32::from_black_alpha(100));
@@ -1472,23 +1459,12 @@ fn add_card(ui: &mut egui::Ui, title: &str, detail: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(CARD_W, CARD_H), Sense::click());
     let p = ui.painter();
     let fill = white(if response.hovered() { 28 } else { 10 });
-    p.rect(rect, 14, fill, Stroke::new(1.0_f32, white(26)), StrokeKind::Inside);
+    p.rect(rect, 8, fill, Stroke::new(1.0_f32, theme::LINE), StrokeKind::Inside);
     let big = if title == "+" { 34.0 } else { 17.0 };
     p.text(rect.center() - vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(big), TEXT);
     let detail: String = detail.chars().take(24).collect();
     p.text(rect.center() + vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, detail, egui::FontId::proportional(11.5), DIM);
     response.clicked()
-}
-
-/// A full-height glass panel filling the space it is given.
-fn panel(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    let size = ui.available_size();
-    theme::glass().show(ui, |ui| {
-        // 14 px padding and a 1 px border on each side.
-        ui.set_width(size.x - 30.0);
-        ui.set_height(size.y - 30.0);
-        content(ui);
-    });
 }
 
 fn resize_edges(ctx: &egui::Context) {

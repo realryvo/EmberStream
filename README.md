@@ -14,27 +14,36 @@ A loading window appears, then a setup assistant walks you through FFmpeg, your
 screen, sound, platforms and quality, with music that you can switch off. **Skip setup**
 jumps straight to the app, and **Settings > Run setup again** brings it back.
 
+## Arrange your screen
+Every box on the stream screen and in the editor is a panel:
+- **Move:** drag its title bar. It snaps to the edges of other panels.
+- **Resize:** drag any edge or corner.
+- **Hide:** press the x. Bring it back from **Layout** at the top.
+- **Layout > Lock panels** stops accidental moves; **Reset layout** starts over.
+
+Your layout is saved. The icons on the left switch between **Home**, **Stream** and **Edit**.
+
 ## Set up your picture
 4. Your main screen is already added to the **Main** scene.
-5. The dock at the bottom has **Sources** (live cards), **Audio** and **Add** pages.
-   Open **Add** to add a screen, window, webcam, image, text or color block.
-   Click a card to edit it in the **Source** tab on the right; its switch shows or hides it.
-6. Drag a source in the preview to move it. Drag the blue dot to resize
+5. In the **Sources** panel press **+ Add source** to add a screen, window, webcam, image,
+   video, text or color block. Click a source to edit it in **Source properties**; its
+   switch shows or hides it.
+6. Drag a source in the preview to move it. Drag the orange dot to resize
    (hold Shift to stretch freely). **Corner** puts a webcam bottom right.
 7. **Forward / Back** change which source is in front.
 
 ## Set up sound
-8. On the dock's **Audio** page, leave both on **Default**, or pick your speakers/headset
+8. In the **Audio mixer** panel, leave both on **Default**, or pick your speakers/headset
    (Desktop) and your microphone (Mic). Talk and check the meter moves.
 
 ## Capture one app's sound (game, Spotify, Discord)
-Open the app first. In the dock choose **Add**, then click its **App audio** card. It
-appears on the **Audio** page with its own volume, mute and meter. Desktop audio already
+Open the app first. Press **+ Add source**, then click its **App audio** card. It
+appears in the **Audio mixer** with its own volume, mute and meter. Desktop audio already
 contains every app, so click **Mute desktop** to avoid hearing it twice. Your viewers
 then hear only the apps you added, plus your mic. Needs Windows 10 version 2004 or newer.
 
 ## Clean up your mic
-On the **Audio** page, under Mic, **Noise suppression** (on by default) removes fan hiss and
+In the **Audio mixer**, **Noise suppression** (on by default) removes fan hiss and
 much of the keyboard noise. Turn on **Noise gate** to silence the mic when you are not
 talking: raise the dB slider until typing no longer moves the mic meter, but speech does.
 
@@ -46,23 +55,24 @@ Click it for late frames, bitrate and the upload queue.
 - **PC is struggling:** lower the resolution or frame rate.
 
 ## Edit videos
-The app opens on a choice: **Record / Live stream** or **Edit videos**.
-1. Press **Import** (or drag files in). Videos and photos are added to the timeline.
+The app opens on a choice: **Record or stream** or **Edit videos**.
+1. Press **Import** (or drag files in). Videos and photos are added to the timeline
+   and listed in **Media**, where a click adds one again.
 2. Drag a clip to reorder it, drag its edges to trim, press **S** to split at the red playhead.
 3. Select a clip to set speed, volume, crossfade and fades, a color filter, brightness,
    contrast, saturation, rotation and a title.
-4. Under **Project** choose the size (including vertical 9:16), frame rate and music.
+4. In **Project and music** choose the size (including vertical 9:16), frame rate and music.
 5. **Space** plays. **Ctrl+Z** and **Ctrl+Y** undo and redo. **Export** saves an MP4.
 
 The project is saved automatically. There is one video track: no layered tracks,
 keyframes or green screen yet.
 
 ## Play a video file
-In the dock choose **Add > Video file** and pick a file (or drag one onto the window while
-the source is selected). Set **Loop**, **Restart** and **Volume** on the right. It plays
+Choose **+ Add source > Video file** and pick a file (or drag one onto the window while
+the source is selected). Set **Loop**, **Restart** and **Volume** in **Source properties**. It plays
 whenever it is visible in the current scene, and starts over when you switch back to it.
 You hear it too; turn off
-**Hear videos on my speakers** on the Audio page if you only want viewers to hear it.
+**Hear videos on my speakers** in the Audio mixer if you only want viewers to hear it.
 
 ## Automatic updates
 Copies downloaded from the GitHub **Releases** page update themselves. At launch a new
@@ -89,7 +99,7 @@ Signing in needs a free "app ID" that belongs to you.
 3. Name: anything unique. OAuth Redirect URL: `http://localhost`.
    Category: **Broadcaster Suite**. Client Type: **Public**.
 4. Copy the **Client ID** into EmberStream > **Settings** > Twitch Client ID.
-5. Open the **Stream to** tab, click **Sign in with Twitch**, and enter the code shown.
+5. In the **Stream to** panel, click **Sign in with Twitch**, and enter the code shown.
 
 ## Connect YouTube (one time, about 10 minutes)
 1. Open https://console.cloud.google.com and create a project.
@@ -98,7 +108,7 @@ Signing in needs a free "app ID" that belongs to you.
    **External**, and under **Audience** add your Google account as a test user.
 4. Under **Clients**, create a client of type **Desktop app**. Copy the Client ID and
    secret straight away into EmberStream > **Settings**.
-5. In the **Stream to** tab, click **Sign in with YouTube** and allow access.
+5. In the **Stream to** panel, click **Sign in with YouTube** and allow access.
    Google warns that the app is unverified; it is your own app, so continue.
 6. Your channel must have live streaming enabled (youtube.com/features). The first
    activation can take 24 hours.
@@ -109,9 +119,9 @@ While the Google project is in **Testing**, the sign-in expires every 7 days. Ch
 If you would rather not do this, skip both and use **or paste a stream key**.
 
 ## Go live
-1. **Details** tab: set the title. YouTube also gets the description, visibility and
+1. **Stream details** panel: set the title. YouTube also gets the description, visibility and
    "made for kids". Twitch also gets the category and tags (Twitch has no description).
-2. **Stream to** tab: switch on every platform you want. Kick and Custom need the
+2. **Stream to** panel: switch on every platform you want. Kick and Custom need the
    server URL and stream key from their dashboard.
 3. Click **Go Live**. The bottom bar shows each platform: **sending**, **reconnecting**
    or **failed** (hover for the reason). **Sending** means data is going out; check the
