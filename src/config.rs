@@ -167,6 +167,7 @@ pub struct Config {
     /// The close button keeps the app running by the clock.
     pub close_to_tray: bool,
     pub notifications: bool,
+    pub games: crate::game::Settings,
 }
 
 impl Default for Config {
@@ -219,6 +220,7 @@ impl Default for Config {
             lock_layout: false,
             close_to_tray: true,
             notifications: true,
+            games: crate::game::Settings::default(),
         }
     }
 }

@@ -137,7 +137,7 @@ impl Editor {
         self.shown = None;
     }
 
-    fn import(&mut self, ffmpeg: &std::path::Path, files: Vec<String>) {
+    pub(super) fn import(&mut self, ffmpeg: &std::path::Path, files: Vec<String>) {
         if files.is_empty() {
             return;
         }
@@ -1044,6 +1044,7 @@ impl Editor {
 enum Glyph {
     Home,
     Stream,
+    Games,
     Edit,
     Settings,
 }
@@ -1064,6 +1065,14 @@ fn glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, k: f32, color: Color32) {
         Glyph::Stream => {
             p.circle_stroke(c, 8.0 * k, s);
             p.circle_filled(c, 3.5 * k, color);
+        }
+        Glyph::Games => {
+            let r = Rect::from_center_size(c, vec2(18.0, 12.0) * k);
+            p.rect_stroke(r, 4, s, StrokeKind::Middle);
+            line(at(-5.0, -3.0), at(-5.0, 3.0));
+            line(at(-8.0, 0.0), at(-2.0, 0.0));
+            p.circle_filled(at(4.0, -1.8), 1.4 * k, color);
+            p.circle_filled(at(7.0, 1.8), 1.4 * k, color);
         }
         Glyph::Edit => {
             p.circle_stroke(at(-5.0, 5.0), 3.0 * k, s);
@@ -1087,11 +1096,15 @@ impl App {
         self.stream.is_some() || self.record.is_some() || self.preparing.is_some()
     }
 
-    fn open_editor(&mut self, ctx: &egui::Context) {
+    pub(super) fn open_editor(&mut self, ctx: &egui::Context) {
         if self.editor.is_none() {
             self.editor = Some(Editor::new(ctx));
         }
         self.phase = Phase::Edit;
+    }
+
+    pub(super) fn any_busy(&self) -> bool {
+        self.busy() || self.games.busy()
     }
 
     /// The strip of icons down the left side, on every screen.
@@ -1102,7 +1115,8 @@ impl App {
             let items = [
                 (Glyph::Home, "Home", Phase::Choose, all.top() + 30.0),
                 (Glyph::Stream, "Record and stream", Phase::Main, all.top() + 78.0),
-                (Glyph::Edit, "Edit videos", Phase::Edit, all.top() + 126.0),
+                (Glyph::Games, "Gaming captures", Phase::Games, all.top() + 126.0),
+                (Glyph::Edit, "Edit videos", Phase::Edit, all.top() + 174.0),
             ];
             let button = |ui: &mut egui::Ui, g: Glyph, hint: &str, y: f32, on: bool| {
                 let r = Rect::from_center_size(pos2(all.center().x, y), vec2(40.0, 40.0));
@@ -1117,6 +1131,9 @@ impl App {
             };
             for (g, hint, phase, y) in items {
                 let here = self.phase == phase;
+                if phase == Phase::Games && self.games.active() {
+                    ui.painter().circle_filled(pos2(all.right()-8.0, y-14.0), 3.0, RED);
+                }
                 if button(ui, g, hint, y, here) && !here {
                     if busy && phase != Phase::Main {
                         self.say("Stop streaming and recording first.", YELLOW);
@@ -1165,7 +1182,7 @@ impl App {
             let p = ui.painter().clone();
             p.text(r.center() - vec2(0.0, 190.0), egui::Align2::CENTER_CENTER, "What do you want to do?", egui::FontId::proportional(28.0), TEXT);
             p.text(r.center() - vec2(0.0, 156.0), egui::Align2::CENTER_CENTER, "You can switch any time from the left bar.", egui::FontId::proportional(13.5), DIM);
-            let w = ((r.width() - 90.0) / 2.0).min(360.0);
+            let w = ((r.width() - 90.0) / 3.0).min(340.0);
             let mut card = |x: f32, g: Glyph, title: &str, text: &str, label: &str, fill: Color32| {
                 let at = Rect::from_min_size(r.center() + vec2(x, -110.0), vec2(w, 260.0));
                 p.rect(at, 10, theme::PANEL, Stroke::new(1.0_f32, theme::LINE), StrokeKind::Inside);
@@ -1179,15 +1196,17 @@ impl App {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(title));
                 theme::capsule(&mut child, Icon::None, label, fill, place.width()).clicked()
             };
-            let stream = card(-w - 15.0, Glyph::Stream, "Record or stream", "Set up scenes and sources, then record or go live to Twitch and YouTube.", "Open studio", ACCENT);
-            let edit = card(15.0, Glyph::Edit, "Edit videos", "Cut, trim, add titles, filters, transitions and music, then export.", "Open editor", theme::RAISED);
+            let stream = card(-w * 1.5 - 14.0, Glyph::Stream, "Record or stream", "Set up scenes and sources, then record or go live to Twitch and YouTube.", "Open studio", ACCENT);
+            let games = card(-w * 0.5, Glyph::Games, "Gaming captures", "Auto-record supported games, create highlights and share clips.", "Open captures", theme::RAISED);
+            let edit = card(w * 0.5 + 14.0, Glyph::Edit, "Edit videos", "Cut, trim, add titles, filters, transitions and music, then export.", "Open editor", theme::RAISED);
+            if games { self.phase = Phase::Games; }
             if stream {
                 self.phase = Phase::Main;
             }
             if edit {
                 self.open_editor(ctx);
             }
-            if matches!(*self.updater.lock().unwrap(), update::State::Ready { .. }) {
+            if !self.any_busy() && matches!(*self.updater.lock().unwrap(), update::State::Ready { .. }) {
                 let at = Rect::from_center_size(r.center() + vec2(0.0, 185.0), vec2(150.0, 34.0));
                 if ui.put(at, egui::Button::new("Update ready")).clicked() {
                     self.installing = Some(3);

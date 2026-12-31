@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "emberstream"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -732,6 +732,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "url",
  "wasapi",
  "windows-sys 0.59.0",
 ]

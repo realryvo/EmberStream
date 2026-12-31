@@ -9,6 +9,7 @@ pub enum Phase {
     Main,
     Choose,
     Edit,
+    Games,
 }
 
 const LAST_STEP: usize = 6;

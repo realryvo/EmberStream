@@ -56,7 +56,7 @@ fn watch(child: &mut Child, secrets: Vec<String>) -> Arc<Stats> {
     stats
 }
 
-fn encoder_args(c: &Config) -> Vec<String> {
+pub(crate) fn encoder_args(c: &Config) -> Vec<String> {
     let kb = format!("{}k", c.video_kbps);
     let mut a: Vec<String> = vec!["-c:v".into(), c.encoder.clone()];
     let extra: &[&str] = match c.encoder.as_str() {

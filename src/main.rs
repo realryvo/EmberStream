@@ -6,6 +6,7 @@ mod config;
 mod denoise;
 mod ffmpeg;
 mod health;
+mod game;
 mod media;
 mod music;
 mod output;

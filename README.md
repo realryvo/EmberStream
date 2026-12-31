@@ -219,3 +219,42 @@ The exe appears in `target\release\`.
 | `src/ffmpeg.rs` | Finding and downloading FFmpeg |
 | `src/config.rs` | Saved settings |
 | `src/win.rs` | Windows calls |
+
+## Streaming Essentials (v0.11.0): Gaming captures
+
+The new **Gaming** workspace is independent of the existing **Record or stream**
+studio and **Edit videos** editor. It is off by default. Open Gaming, install FFmpeg
+if needed, and turn on **Auto record games**. EmberStream detects supported
+foreground game executable names (including Roblox, VRChat, Fortnite, Counter-Strike,
+Minecraft Bedrock and more). **Manage games** lets you add an exact executable from
+running windows or enter its name manually.
+
+- The exact game window and process audio are captured using Windows Graphics
+  Capture and Windows application loopback. No desktop, microphone, browser or
+  Discord audio is added by default. The selected HWND is retained across alt-tab;
+  switching to another window never changes the capture target. Some exclusive
+  fullscreen, minimized, protected or anti-cheat games may not supply frames; try
+  borderless/windowed mode with current FFmpeg. No desktop fallback is used.
+- Close the game (or click **Stop & save session**) to save a recoverable MKV. Manual
+  stop suppresses that session until the window closes or auto capture is toggled.
+  Capture also stops when Studio starts streaming/recording, when the time cap or
+  folder storage cap is reached, or when auto capture is turned off. No videos are
+  automatically deleted. An interrupted .recording.mkv may appear as recovered.
+- Choose 720p/1080p and 30/60 fps; Studio encoder selection is reused. Keep
+  EmberStream running (including in the tray) for automatic game detection.
+- The searchable library shows finished gaming captures, compatible videos in the
+  configured Studio recording folder, and imported videos. Play with the system
+  video player, open any video in the editor, or create a 30/60/120-second highlight
+  from the end of a saved session. This is full-session auto capture, not a rolling
+  pre-event replay buffer or in-game overlay.
+- Captures remain local. **Share** explicitly prepares and uploads a H.264/AAC,
+  fast-start MP4 to your own server, then copies a direct URL. The **Shared** filter
+  shows items with a share link. **Revoke** removes the server copy, not the local
+  video. Files over 10 minutes or 150 MiB require a shorter highlight.
+
+The included [self-hosted sharing server](share-server/README.md) provides token-
+authenticated uploads, unlisted random URLs, byte-range playback, quotas and link
+revocation. Deploy it behind public HTTPS before connecting it in **Sharing settings**.
+Discord can display compatible direct MP4 links inline depending on its media proxy,
+client and limits; playback in a browser is also supported. No public server is
+configured by default, and the upload token is encrypted by Windows DPAPI when saved.

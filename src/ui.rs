@@ -25,6 +25,8 @@ type Prepared = (Vec<Endpoint>, Vec<String>);
 mod editor;
 #[path = "setup.rs"]
 mod setup;
+#[path = "game_ui.rs"]
+mod game_ui;
 use setup::Phase;
 
 #[derive(Clone, Copy)]
@@ -85,6 +87,7 @@ pub struct App {
     detected: Option<&'static str>,
     history: History,
     editor: Option<editor::Editor>,
+    games: crate::game::State,
     updater: update::Updater,
     /// True on the first start after installing an update.
     just_updated: bool,
@@ -125,6 +128,7 @@ impl App {
             }
         }
         let found = ffmpeg::locate(&c.ffmpeg_path);
+        let games = crate::game::State::new(&c.games);
         let config = Arc::new(Mutex::new(c));
         let video = video::start(config.clone());
         let audio = audio::start(config.clone());
@@ -164,6 +168,7 @@ impl App {
             detected: None,
             history: History::default(),
             editor: None,
+            games,
             updater: update::start(),
             just_updated: std::env::args().any(|a| a == "--updated"),
             installing: None,
@@ -281,7 +286,7 @@ impl App {
                     editor.pause();
                 }
                 if !std::mem::replace(&mut self.told_tray, true) {
-                    let still = if self.busy() { "Your stream or recording keeps going." } else { "Click the flame icon to open it again." };
+                    let still = if self.any_busy() { "Your stream or recording keeps going." } else { "Click the flame icon to open it again." };
                     tray::notify("EmberStream is still running", &format!("{still} Right-click the icon to quit."));
                 }
             }
@@ -293,10 +298,10 @@ impl App {
                     self.in_tray = false;
                 }
                 // Never end a stream by accident.
-                tray::Event::Quit if self.busy() => {
+                tray::Event::Quit if self.any_busy() => {
                     tray::show();
                     self.in_tray = false;
-                    self.say("Stop streaming and recording before quitting.", YELLOW);
+                    self.say("Stop active recordings or wait for clip processing before quitting.", YELLOW);
                 }
                 tray::Event::Quit => {
                     self.quitting = true;
@@ -552,7 +557,7 @@ impl App {
                         }
                         let update = self.updater.lock().unwrap().clone();
                         if let update::State::Ready { version, .. } = update {
-                            let busy = self.stream.is_some() || self.record.is_some() || self.preparing.is_some();
+                            let busy = self.any_busy();
                             let fill = if busy { white(22) } else { GREEN.gamma_multiply(0.7) };
                             let hint = if busy {
                                 format!("Version {version} is ready. Stop streaming and recording first.")
@@ -1444,6 +1449,15 @@ impl eframe::App for App {
         // Work on a copy so the video and audio threads are never blocked by drawing.
         let mut c = self.config.lock().unwrap().clone();
         self.poll(&c);
+        let studio_busy = self.busy();
+        let game_allowed = !matches!(self.phase, Phase::Loading | Phase::Setup) && self.installing.is_none();
+        if let Some(event) = self.games.tick(&c, self.ffmpeg.as_deref(), studio_busy, game_allowed) {
+            match event {
+                Ok(s) => self.toast("Game capture", &s, GREEN),
+                Err(e) => self.say(e, RED),
+            }
+        }
+        self.poll_game_jobs(ctx, &mut c);
         if let Some(found) = self.detecting.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.detected = Some(found);
             self.detecting = None;
@@ -1463,13 +1477,16 @@ impl eframe::App for App {
             win::round_corners("EmberStream");
         }
         theme::wallpaper(ctx);
-        let away = matches!(self.phase, Phase::Choose | Phase::Edit);
+        let away = matches!(self.phase, Phase::Choose | Phase::Edit | Phase::Games);
         // Nothing to draw for while it sits in the tray.
         self.video.lock().unwrap().paused = away || (self.in_tray && !self.busy());
         let tick = if self.in_tray { 250 } else { 33 };
         if away {
             if self.phase == Phase::Choose {
                 self.chooser(ctx);
+                self.settings(ctx, &mut c);
+            } else if self.phase == Phase::Games {
+                self.game_workspace(ctx, &mut c);
                 self.settings(ctx, &mut c);
             } else {
                 self.edit(ctx, &mut c);
@@ -1524,6 +1541,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         tray::remove();
+        self.games.finish();
         self.config.lock().unwrap().save();
         if let Some(s) = &mut self.stream {
             s.finish();

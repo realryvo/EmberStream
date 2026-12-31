@@ -172,3 +172,17 @@ pub fn capture(exe: String, queue: Queue, stop: Arc<AtomicBool>, status: Arc<Mut
         }
     });
 }
+
+/// Capture only this particular game process and its children, never another instance
+/// with the same executable name. Game capture records silence if loopback is unavailable.
+pub fn capture_session(pid: u32, exe: String, queue: Queue, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        if initialize_mta().is_err() {
+            *status.lock().unwrap() = "Game audio unavailable; recording silence".into();
+            return;
+        }
+        if let Err(e) = record(pid, &exe, &queue, &stop) {
+            *status.lock().unwrap() = format!("Game audio unavailable: {e}");
+        }
+    });
+}

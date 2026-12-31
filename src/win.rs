@@ -150,3 +150,75 @@ pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
 pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     dpapi(data, false)
 }
+
+/// A visible top-level window and its exact process identity. Never use a title alone
+/// to choose a game: titles can change or be shared by unrelated apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameWindow {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub exe: String,
+    pub title: String,
+}
+
+fn game_window(hwnd: HWND) -> Option<GameWindow> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() { return None; }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut rect) == 0 || rect.right - rect.left < 200 || rect.bottom - rect.top < 120 {
+            return None;
+        }
+        let mut title_buf = [0u16; 512];
+        let n = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if n <= 0 { return None; }
+        let title = String::from_utf16_lossy(&title_buf[..n as usize]);
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() { return None; }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 { return None; }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = path.rsplit(['\\', '/']).next()?.to_owned();
+        if ["explorer.exe", "applicationframehost.exe", "systemsettings.exe", "textinputhost.exe", "searchhost.exe", "emberstream.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n)) {
+            return None;
+        }
+        Some(GameWindow { hwnd: hwnd as isize, pid, exe, title })
+    }
+}
+
+pub fn foreground_game_window() -> Option<GameWindow> {
+    game_window(unsafe { GetForegroundWindow() })
+}
+
+unsafe extern "system" fn game_window_cb(hwnd: HWND, data: LPARAM) -> BOOL {
+    if let Some(window) = game_window(hwnd) {
+        (*(data as *mut Vec<GameWindow>)).push(window);
+    }
+    1
+}
+
+pub fn game_windows() -> Vec<GameWindow> {
+    let mut list: Vec<GameWindow> = Vec::new();
+    unsafe { EnumWindows(Some(game_window_cb), &mut list as *mut _ as LPARAM); }
+    list.sort_by_key(|w| w.exe.to_lowercase());
+    list
+}
+
+/// Minimized/alt-tabbed windows still belong to the same game. Stop only when
+/// the exact handle disappears or switches process.
+pub fn game_window_alive(window: &GameWindow) -> bool {
+    unsafe {
+        let hwnd = window.hwnd as HWND;
+        let mut pid = 0;
+        IsWindow(hwnd) != 0 && GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == window.pid
+    }
+}
