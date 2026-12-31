@@ -195,6 +195,12 @@ fn game_window(hwnd: HWND) -> Option<GameWindow> {
     }
 }
 
+pub fn app_in_foreground() -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid); }
+    pid == std::process::id()
+}
+
 pub fn foreground_game_window() -> Option<GameWindow> {
     game_window(unsafe { GetForegroundWindow() })
 }

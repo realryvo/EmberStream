@@ -481,6 +481,16 @@ impl App {
         }
     }
 
+    // Publish controls after handling this frame's input. Minimize can be the
+    // final redraw, so never defer arming or disarming to the next frame.
+    fn commit_frame(&mut self, c: Config) {
+        let allowed = !matches!(self.phase, Phase::Loading | Phase::Setup)
+            && self.installing.is_none() && !self.quitting;
+        self.games.configure(&c, self.ffmpeg.as_deref(), self.busy(), allowed);
+        self.save(&c);
+        *self.config.lock().unwrap() = c;
+    }
+
     /// Write settings to disk, at most once a second and only when they changed.
     fn save(&mut self, c: &Config) {
         if self.last_save.elapsed() > Duration::from_secs(1) {
@@ -1449,9 +1459,7 @@ impl eframe::App for App {
         // Work on a copy so the video and audio threads are never blocked by drawing.
         let mut c = self.config.lock().unwrap().clone();
         self.poll(&c);
-        let studio_busy = self.busy();
-        let game_allowed = !matches!(self.phase, Phase::Loading | Phase::Setup) && self.installing.is_none();
-        if let Some(event) = self.games.tick(&c, self.ffmpeg.as_deref(), studio_busy, game_allowed) {
+        if let Some(event) = self.games.poll() {
             match event {
                 Ok(s) => self.toast("Game capture", &s, GREEN),
                 Err(e) => self.say(e, RED),
@@ -1495,8 +1503,7 @@ impl eframe::App for App {
             // Same as the end of a normal frame.
             resize_edges(ctx);
             self.draw_toasts(ctx);
-            self.save(&c);
-            *self.config.lock().unwrap() = c;
+            self.commit_frame(c);
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
@@ -1508,8 +1515,7 @@ impl eframe::App for App {
                 self.settings(ctx, &mut c);
             }
             self.draw_toasts(ctx);
-            self.save(&c);
-            *self.config.lock().unwrap() = c;
+            self.commit_frame(c);
             return;
         }
         resize_edges(ctx);
@@ -1534,8 +1540,7 @@ impl eframe::App for App {
             self.start_setup(ctx);
         }
         self.draw_toasts(ctx);
-        self.save(&c);
-        *self.config.lock().unwrap() = c;
+        self.commit_frame(c);
         ctx.request_repaint_after(Duration::from_millis(tick));
     }
 

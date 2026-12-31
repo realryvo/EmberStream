@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "game/recorder.rs"]
+mod recorder;
+#[path = "game/grid.rs"]
+pub(crate) mod grid;
+
 pub const MAX_SHARE: u64 = 150 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 const BUILTIN: &[&str] = &[
@@ -103,6 +108,22 @@ fn directory_bytes(dir: &Path) -> u64 {
     ).fold(0, u64::saturating_add)
 }
 
+// Preserve partial writes while the encoder is busy. A timeout just lets us
+// check for shutdown, even if a minimized game has stopped supplying frames.
+fn write_audio(mut stream: impl Write, mut data: &[u8], stop: &AtomicBool) -> std::io::Result<()> {
+    while !data.is_empty() && !stop.load(Ordering::Relaxed) {
+        use std::io::ErrorKind;
+        match stream.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 struct Capture {
     child: Child,
     window: win::GameWindow,
@@ -117,7 +138,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn start(ffmpeg_path: &Path, c: &Config, window: win::GameWindow, dir: &Path) -> Result<Self, String> {
+    fn start(ffmpeg_path: &Path, c: &recorder::Options, window: win::GameWindow, dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create gaming folder: {e}"))?;
         let base = format!("{}__{}", name_for(&window.exe), stamp());
         let partial = dir.join(format!("{base}.recording.mkv"));
@@ -125,10 +146,11 @@ impl Capture {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let mut quality = c.clone();
-        quality.height = if c.games.height == 1080 { 1080 } else { 720 };
+        let mut quality = Config::default();
+        quality.encoder.clone_from(&c.encoder);
+        quality.height = if c.height == 1080 { 1080 } else { 720 };
         quality.width = quality.height * 16 / 9;
-        quality.fps = if c.games.fps == 60 { 60 } else { 30 };
+        quality.fps = if c.fps == 60 { 60 } else { 30 };
         quality.video_kbps = match (quality.height, quality.fps) {
             (1080, 60) => 8000, (1080, _) => 6000, (_, 60) => 5000, _ => 3500,
         };
@@ -160,9 +182,9 @@ impl Capture {
             }
         });
         let audio_stop = Arc::new(AtomicBool::new(false));
-        let audio_status = Arc::new(Mutex::new(if c.games.capture_audio { String::new() } else { "Game audio off".into() }));
+        let audio_status = Arc::new(Mutex::new(if c.capture_audio { String::new() } else { "Game audio off".into() }));
         let queue: appaudio::Queue = Default::default();
-        if c.games.capture_audio {
+        if c.capture_audio {
             appaudio::capture_session(window.pid, window.exe.clone(), queue.clone(), audio_stop.clone(), audio_status.clone());
         }
         // Independent audio clock: exact game audio only, silence when unavailable.
@@ -177,7 +199,10 @@ impl Capture {
                     Err(_) => return,
                 }
             };
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            // Winsock can inherit the listener's nonblocking mode. A brief
+            // full send buffer must not close audio and end video via -shortest.
+            if stream.set_nonblocking(false).is_err() { return; }
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             queue.lock().unwrap().clear();
             let mut next = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -190,7 +215,7 @@ impl Capture {
                         }
                     }
                 }
-                if stream.write_all(&data).is_err() { break; }
+                if write_audio(&mut stream, &data, &stop).is_err() { break; }
                 next += Duration::from_millis(10);
                 if let Some(wait) = next.checked_duration_since(Instant::now()) { std::thread::sleep(wait); }
                 else if next.elapsed() > Duration::from_millis(100) { next = Instant::now(); }
@@ -354,11 +379,9 @@ pub fn revoke(base: &str, token: &str, link: &str) -> Result<(), String> {
 pub enum JobResult { Clip(Result<PathBuf, String>), Import(Result<PathBuf, String>), Share(String, Result<String, String>), Revoke(String, Result<(), String>) }
 
 pub struct State {
-    capture: Option<Capture>,
+    recorder: recorder::Recorder,
+    capture: Option<recorder::Live>,
     scan_at: Instant,
-    detection_at: Instant,
-    skipped: Option<win::GameWindow>,
-    last_enabled: bool,
     pub status: String,
     pub items: Vec<Item>,
     pub usage: u64,
@@ -382,8 +405,8 @@ impl State {
         use base64::Engine;
         let token = base64::engine::general_purpose::STANDARD.decode(&settings.share_secret).ok()
             .and_then(|b| win::unprotect(&b)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-        Self { capture: None, scan_at: Instant::now() - Duration::from_secs(60),
-            detection_at: Instant::now() - Duration::from_secs(60), skipped: None, last_enabled: false, status: "Auto capture is off".into(),
+        Self { recorder: recorder::Recorder::new(), capture: None, scan_at: Instant::now() - Duration::from_secs(60),
+            status: "Auto capture is off".into(),
             items: vec![], usage: 0, metadata: HashMap::new(), meta_job: None, job: None, job_label: String::new(), search: String::new(),
             filter: 0, selected: None, games_open: false, share_open: false, watch_windows: vec![], watch_input: String::new(), token,
             pending_share: None, pending_revoke: None }
@@ -391,83 +414,28 @@ impl State {
     pub fn active(&self) -> bool { self.capture.is_some() }
     pub fn busy(&self) -> bool { self.active() || self.job.is_some() }
     pub fn recording(&self) -> Option<(&win::GameWindow, Duration, bool)> {
-        self.capture.as_ref().map(|c| (&c.window, c.started.elapsed(), c.stopping.is_some()))
+        self.capture.as_ref().map(|c| (&c.window, c.started.elapsed(), c.stopping))
     }
     pub fn current_audio(&self) -> String {
         self.capture.as_ref().map(|c| c.audio_status.lock().unwrap().clone()).unwrap_or_default()
     }
     pub fn stop(&mut self) {
-        if let Some(c) = &mut self.capture { self.skipped = Some(c.window.clone()); c.request_stop(); }
+        if let Some(c) = &mut self.capture {
+            c.stopping = true;
+            self.recorder.stop(c.started);
+        }
     }
     pub fn refresh(&mut self) { self.scan_at = Instant::now() - Duration::from_secs(60); }
-    pub fn finish(&mut self) {
-        if let Some(c) = &mut self.capture {
-            c.request_stop();
-            while c.poll().is_none() { std::thread::sleep(Duration::from_millis(50)); }
-        }
-        self.capture = None;
+    pub fn finish(&mut self) { self.recorder.finish(); }
+    pub fn configure(&mut self, c: &Config, ff: Option<&Path>, studio_busy: bool, allowed: bool) {
+        self.recorder.configure(c, ff, studio_busy, allowed);
     }
-    pub fn tick(&mut self, c: &Config, ff: Option<&Path>, studio_busy: bool, allowed: bool) -> Option<Result<String, String>> {
-        if self.last_enabled != c.games.enabled { self.last_enabled = c.games.enabled; self.skipped = None; }
-        if let Some(s) = &self.skipped {
-            if !win::game_window_alive(s) { self.skipped = None; }
-        }
-        if let Some(capture) = &mut self.capture {
-            if !c.games.enabled || !c.games.matches(&capture.window.exe) || studio_busy || !allowed || !win::game_window_alive(&capture.window) || capture.started.elapsed() >= Duration::from_secs(c.games.max_minutes.clamp(1, 240) as u64 * 60) {
-                // Never accidentally restart after time cap; otherwise resume naturally after studio stops.
-                if capture.started.elapsed() >= Duration::from_secs(c.games.max_minutes.clamp(1,240) as u64 * 60) { self.skipped = Some(capture.window.clone()); }
-                capture.request_stop();
-            }
-            if capture.started.elapsed() > Duration::from_secs(25) && capture.frames.load(Ordering::Relaxed) == 0 {
-                self.skipped = Some(capture.window.clone());
-                capture.request_stop();
-            }
-            if let Some(result) = capture.poll() {
-                if result.is_err() { self.skipped = Some(capture.window.clone()); }
-                self.capture = None; self.refresh();
-                return Some(result.map(|p| format!("Game video saved: {}", p.file_name().unwrap_or_default().to_string_lossy())));
-            }
-        }
-        if self.detection_at.elapsed() < Duration::from_millis(900) { return None; }
-        self.detection_at = Instant::now();
-        let dir = c.games.folder(&c.record_dir);
-        if self.active() {
-            self.usage = directory_bytes(&dir);
-            if self.usage >= c.games.max_gib.clamp(1, 500) as u64 * GIB {
-                self.stop(); self.status = "Storage limit reached — saving session".into();
-            }
-            return None;
-        }
-        self.status = if !c.games.enabled { "Auto capture is off".into() }
-        else if !allowed { "Waiting for EmberStream to finish starting".into() }
-        else if studio_busy { "Paused while Studio is streaming or recording".into() }
-        else if ff.is_none() { "Install FFmpeg to enable game capture".into() }
-        else {
-            match win::foreground_game_window() {
-                Some(w) if c.games.matches(&w.exe) => {
-                    if self.skipped.as_ref().is_some_and(|s| s.hwnd == w.hwnd && s.pid == w.pid) { "Session stopped; waiting for the game to close".into() }
-                    else {
-                        self.usage = directory_bytes(&dir);
-                        if self.usage >= c.games.max_gib.clamp(1, 500) as u64 * GIB {
-                            "Storage limit reached. Free space or raise the limit.".into()
-                        } else {
-                            match Capture::start(ff.unwrap(), c, w.clone(), &dir) {
-                                Ok(capture) => {
-                                    self.capture = Some(capture);
-                                    self.status = format!("Recording {}", w.title);
-                                    return Some(Ok(self.status.clone()));
-                                }
-                                Err(e) => { self.skipped = Some(w); return Some(Err(e)); }
-                            }
-                        }
-                    }
-                }
-                _ => "Armed — waiting for a recognized game".into()
-            }
-        };
-        None
+    pub fn poll(&mut self) -> Option<Result<String, String>> {
+        let (changed, notice) = self.recorder.poll(&mut self.status, &mut self.capture);
+        if changed { self.refresh(); }
+        notice
     }
-    pub fn library_tick(&mut self, ctx: &eframe::egui::Context, c: &Config, ff: Option<&Path>, studio_file: Option<&str>) {
+    pub fn library_tick(&mut self, ctx: &eframe::egui::Context, c: &Config, studio_file: Option<&str>) {
         if self.scan_at.elapsed() >= Duration::from_secs(2) {
             let dir = c.games.folder(&c.record_dir);
             let mut excluded = Vec::new();
@@ -475,7 +443,8 @@ impl State {
             if let Some(p) = studio_file { excluded.push(PathBuf::from(p)); }
             self.items = scan_library(&dir, Path::new(&c.record_dir), &excluded);
             self.usage = directory_bytes(&dir);
-            self.metadata.retain(|p, _| self.items.iter().any(|i| &i.path == p));
+            let paths: std::collections::HashSet<_> = self.items.iter().map(|i| &i.path).collect();
+            self.metadata.retain(|p, _| paths.contains(p));
             self.scan_at = Instant::now();
         }
         let received = self.meta_job.as_ref().map(|r| r.try_recv());
@@ -488,9 +457,19 @@ impl State {
                 self.metadata.insert(path, (bytes, meta.seconds, texture));
             }
         }
+    }
+    pub fn load_visible(&mut self, visible: &[usize], ff: Option<&Path>) {
+        // A 360×202 RGBA texture is ~284 KiB. Bound the cache even if the
+        // library contains thousands of recordings and prioritize visible rows.
+        if self.metadata.len() > 96 {
+            let keep: std::collections::HashSet<_> = visible.iter().map(|&i| &self.items[i].path).collect();
+            self.metadata.retain(|p, _| keep.contains(p));
+        }
         if self.meta_job.is_none() {
             if let Some(ff) = ff {
-                let batch: Vec<_> = self.items.iter().filter(|i| !self.metadata.get(&i.path).is_some_and(|m| m.0 == i.bytes)).take(4).cloned().collect();
+                let batch: Vec<_> = visible.iter().map(|&i| &self.items[i])
+                    .filter(|i| !self.metadata.get(&i.path).is_some_and(|m| m.0 == i.bytes))
+                    .take(4).cloned().collect();
                 if !batch.is_empty() {
                     let ff = ff.to_path_buf();
                     let (tx, rx) = mpsc::channel();
@@ -564,6 +543,33 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporary_audio_backpressure_preserves_all_samples() {
+        struct SlowSocket(Vec<u8>, usize);
+        impl Write for SlowSocket {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                match self.1 {
+                    2 => Err(std::io::ErrorKind::WouldBlock.into()),
+                    3 => Err(std::io::ErrorKind::TimedOut.into()),
+                    4 => Err(std::io::ErrorKind::Interrupted.into()),
+                    _ => {
+                        let n = bytes.len().min(7);
+                        self.0.extend_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut stream = SlowSocket(Vec::new(), 0);
+        let packet: Vec<u8> = (0..1920).map(|n| n as u8).collect();
+        write_audio(&mut stream, &packet, &AtomicBool::new(false)).unwrap();
+        assert_eq!(stream.0, packet);
+        write_audio(&mut stream, &packet, &AtomicBool::new(true)).unwrap();
+        assert_eq!(stream.0, packet);
+    }
+
     #[test] fn default_is_opt_in_and_matches_exactly() {
         let mut settings = Settings::default();
         assert!(!settings.enabled);

@@ -220,7 +220,7 @@ The exe appears in `target\release\`.
 | `src/config.rs` | Saved settings |
 | `src/win.rs` | Windows calls |
 
-## Streaming Essentials (v0.11.0): Gaming captures
+## Gaming captures (v0.11.1)
 
 The new **Gaming** workspace is independent of the existing **Record or stream**
 studio and **Edit videos** editor. It is off by default. Open Gaming, install FFmpeg
@@ -241,9 +241,13 @@ running windows or enter its name manually.
   folder storage cap is reached, or when auto capture is turned off. No videos are
   automatically deleted. An interrupted .recording.mkv may appear as recovered.
 - Choose 720p/1080p and 30/60 fps; Studio encoder selection is reused. Keep
-  EmberStream running (including in the tray) for automatic game detection.
+  EmberStream running for automatic detection. You can minimize EmberStream or
+  send it to the tray before launching a game. The background worker detects a
+  watched game when it takes focus and saves the recording when it closes.
+  Keep the game itself rendering so Windows can supply video frames.
 - The searchable library shows finished gaming captures, compatible videos in the
-  configured Studio recording folder, and imported videos. Play with the system
+  configured Studio recording folder, and imported videos. Cards resize with the
+  window and load thumbnails for visible rows as you scroll. Play with the system
   video player, open any video in the editor, or create a 30/60/120-second highlight
   from the end of a saved session. This is full-session auto capture, not a rolling
   pre-event replay buffer or in-game overlay.

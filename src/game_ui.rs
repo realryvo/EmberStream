@@ -1,6 +1,6 @@
 //! Gaming capture workspace: an ember-accent library with playable thumbnail cards.
 use super::*;
-use crate::game::{self, JobResult};
+use crate::game::{self, grid::{self, Action}, JobResult};
 use base64::Engine;
 
 impl App {
@@ -43,7 +43,7 @@ impl App {
 
     pub(super) fn game_workspace(&mut self, ctx: &egui::Context, c: &mut Config) {
         let active_studio_file = self.record.as_ref().map(|_| self.record_file.as_str());
-        self.games.library_tick(ctx, c, self.ffmpeg.as_deref(), active_studio_file);
+        self.games.library_tick(ctx, c, active_studio_file);
         egui::TopBottomPanel::top("games-top").show_separator_line(false)
             .frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(14, 7)))
             .show(ctx, |ui| {
@@ -91,7 +91,7 @@ impl App {
                             });
                         });
                         ui.add_space(4.0);
-                        caption(ui, "Starts when a recognized game is in the foreground. Only the game window is recorded.", DIM);
+                        caption(ui, "Focus a recognized game to start. EmberStream can stay minimized or in the tray.", DIM);
                         ui.separator();
                         let rec = self.games.recording().map(|(w, elapsed, stopping)| (w.title.clone(), elapsed, stopping));
                         if let Some((title, elapsed, stopping)) = rec {
@@ -175,22 +175,30 @@ impl App {
                 });
             });
             ui.add_space(15.0);
-            ui.horizontal(|ui| {
+            let mut reset_scroll = false;
+            let wide = ui.available_width() >= 680.;
+            let search = |ui: &mut egui::Ui, text: &mut String| {
+                ui.add(egui::TextEdit::singleline(text).hint_text("Search videos…").desired_width(170.)).changed()
+            };
+            ui.horizontal_wrapped(|ui| {
                 for (index, label) in ["All videos", "Game sessions", "Studio recordings", "Shared"].iter().enumerate() {
-                    ui.selectable_value(&mut self.games.filter, index, *label);
+                    reset_scroll |= ui.selectable_value(&mut self.games.filter, index, *label).changed();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.games.search).hint_text("Search videos…").desired_width(170.0));
-                });
+                if wide {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        reset_scroll |= search(ui, &mut self.games.search);
+                    });
+                }
             });
-            ui.add_space(12.0);
+            if !wide { reset_scroll |= search(ui, &mut self.games.search); }
+            ui.add_space(12.);
             let query = self.games.search.trim().to_lowercase();
-            let items: Vec<_> = self.games.items.iter().filter(|i| {
+            let items: Vec<usize> = self.games.items.iter().enumerate().filter_map(|(index, i)| {
                 let filter = match self.games.filter {
                     1 => i.gaming, 2 => !i.gaming, 3 => c.games.links.contains_key(&i.key()), _ => true,
                 };
-                filter && (query.is_empty() || i.path.to_string_lossy().to_lowercase().contains(&query))
-            }).cloned().collect();
+                (filter && (query.is_empty() || i.path.to_string_lossy().to_lowercase().contains(&query))).then_some(index)
+            }).collect();
             if items.is_empty() {
                 ui.add_space(64.0);
                 ui.vertical_centered(|ui| {
@@ -203,92 +211,62 @@ impl App {
                     }
                 });
             } else {
-                // Adaptive, equal-width cards; thumbnail aspect ratio and action row stay aligned.
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let gap = 12.0;
-                    let columns = ((ui.available_width() + gap) / (230.0 + gap)).floor().max(1.0).min(4.0) as usize;
-                    let width = (ui.available_width() - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
-                    for row in items.chunks(columns) {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for item in row {
-                                ui.push_id(&item.path, |ui| {
-                                    self.capture_card(ui, c, item, width, ctx);
-                                });
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
+                let idle = self.games.job.is_none();
+                let can_edit = self.ffmpeg.is_some() && !self.busy();
+                let mut clicked = None;
+                let visible = grid::show(ui, items.len(), reset_scroll, |ui, rect, index| {
+                    let item = &self.games.items[items[index]];
+                    let meta = self.games.metadata.get(&item.path).filter(|m| m.0 == item.bytes);
+                    let card = grid::Card {
+                        item,
+                        selected: self.games.selected.as_ref() == Some(&item.path),
+                        texture: meta.and_then(|m| m.2.as_ref()).map(|t| t.id()),
+                        duration: meta.and_then(|m| m.1),
+                        shared: c.games.links.contains_key(&item.key()),
+                        can_edit,
+                        can_encode: idle && self.ffmpeg.is_some(),
+                        idle,
+                    };
+                    if let Some(action) = card.show(ui, rect) { clicked = Some((action, item.clone())); }
                 });
+                self.games.load_visible(&items[visible], self.ffmpeg.as_deref());
+                if let Some((action, item)) = clicked { self.capture_action(ctx, c, action, item); }
             }
         });
         self.game_dialogs(ctx, c);
     }
 
-    fn capture_card(&mut self, ui: &mut egui::Ui, c: &mut Config, item: &game::Item, width: f32, ctx: &egui::Context) {
-        let selected = self.games.selected.as_ref() == Some(&item.path);
-        let border = if selected { ACCENT } else { theme::LINE };
-        egui::Frame::new().fill(theme::PANEL).corner_radius(10).stroke(Stroke::new(1.0_f32, border)).inner_margin(egui::Margin::same(9))
-            .show(ui, |ui| {
-                let w = (width - 20.0).max(140.0);
-                ui.set_width(w); ui.set_max_width(w);
-                let (rect, response) = ui.allocate_exact_size(vec2(w, w * 9.0 / 16.0), Sense::click());
-                ui.painter().rect_filled(rect, 6, Color32::from_rgb(35, 34, 43));
-                if let Some((_, _, Some(texture))) = self.games.metadata.get(&item.path) {
-                    ui.painter().image(texture.id(), rect, Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)), Color32::WHITE);
+    fn capture_action(&mut self, ctx: &egui::Context, c: &Config, action: Action, item: game::Item) {
+        match action {
+            Action::Play => {
+                win::open_url(&item.key());
+                self.games.selected = Some(item.path);
+            }
+            Action::Edit => {
+                if let Some(ff) = self.ffmpeg.clone() {
+                    self.open_editor(ctx);
+                    if let Some(ed) = self.editor.as_mut() { ed.import(&ff, vec![item.key()]); }
                 }
-                let center = rect.center();
-                ui.painter().circle_filled(center, 21.0, Color32::from_black_alpha(155));
-                ui.painter().add(egui::Shape::convex_polygon(vec![center+vec2(-5.0,-9.0),center+vec2(10.0,0.0),center+vec2(-5.0,9.0)], Color32::WHITE, Stroke::NONE));
-                if let Some((_, Some(duration), _)) = self.games.metadata.get(&item.path) {
-                    let text = game::duration_text(*duration);
-                    let badge = Rect::from_min_size(rect.right_bottom()-vec2(57.0,24.0),vec2(52.0,20.0));
-                    ui.painter().rect_filled(badge, 4,Color32::from_black_alpha(210));
-                    ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER,text,egui::FontId::proportional(12.0),Color32::WHITE);
+            }
+            Action::Highlight(seconds) => {
+                if let Some(ff) = self.ffmpeg.as_deref() {
+                    self.games.make_clip(ff, &item.path, &c.games.folder(&c.record_dir), seconds);
                 }
-                if response.on_hover_text("Play in your video player").clicked() {
-                    self.games.selected = Some(item.path.clone());
-                    win::open_url(&item.path.to_string_lossy());
+            }
+            Action::Copy => {
+                if let Some(link) = c.games.links.get(&item.key()) {
+                    ctx.copy_text(link.clone());
+                    self.say("Link copied — paste in Discord.", GREEN);
                 }
-                ui.add_space(4.0);
-                let type_label = if item.recovered { "Recovered" } else if item.gaming { "Gaming" } else { "Studio" };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(type_label).color(if item.recovered { YELLOW } else { ACCENT }).size(11.5).strong());
-                    if c.games.links.contains_key(&item.key()) { ui.label(RichText::new("• Shared").size(11.5).color(GREEN)); }
-                });
-                ui.add(egui::Label::new(RichText::new(item.name()).strong().size(15.0)).truncate()).on_hover_text(item.path.display().to_string());
-                ui.label(RichText::new(game::size_text(item.bytes)).size(12.0).color(DIM));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let available = self.ffmpeg.is_some();
-                    let idle = self.games.job.is_none();
-                    if ui.add_enabled(available && !self.busy(), egui::Button::new("Edit")).clicked() {
-                        if let Some(ff) = self.ffmpeg.clone() {
-                            self.open_editor(ctx);
-                            if let Some(ed) = self.editor.as_mut() { ed.import(&ff, vec![item.key()]); }
-                        }
-                    }
-                    ui.add_enabled_ui(available && idle, |ui| {
-                        ui.menu_button("Highlight", |ui| {
-                            for secs in [30,60,120] {
-                                if ui.button(format!("Last {secs} seconds")).clicked() {
-                                    if let Some(ff) = self.ffmpeg.as_deref() {
-                                        self.games.make_clip(ff, &item.path, &c.games.folder(&c.record_dir), secs);
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    });
-                    if let Some(link) = c.games.links.get(&item.key()) {
-                        if ui.button("Copy link").clicked() { ctx.copy_text(link.clone()); self.say("Link copied — paste in Discord.", GREEN); }
-                        if ui.add_enabled(idle, egui::Button::new("Revoke")).clicked() { self.games.pending_revoke = Some(item.key()); }
-                    } else if ui.add_enabled(idle && available, egui::Button::new(RichText::new("Share").color(ACCENT))).clicked() {
-                        self.games.pending_share = Some(item.path.clone());
-                        if game::checked_base(&c.games.share_base).is_err() || self.games.token.trim().is_empty() { self.games.share_open = true; }
-                    }
-                });
-            });
+            }
+            Action::Revoke => self.games.pending_revoke = Some(item.key()),
+            Action::Share => {
+                self.games.pending_share = Some(item.path);
+                if game::checked_base(&c.games.share_base).is_err() || self.games.token.trim().is_empty() {
+                    self.games.share_open = true;
+                }
+            }
+        }
     }
 
     fn game_dialogs(&mut self, ctx: &egui::Context, c: &mut Config) {
