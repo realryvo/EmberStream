@@ -67,10 +67,89 @@ impl Clip {
     }
 }
 
+/// Independently timed tracks above the primary, ripple-edited video track.
+/// Coordinates and width are normalized to the canvas (0.0 to 1.0).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum LayerKind {
+    #[default]
+    Visual,
+    Audio,
+    Caption,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Layer {
+    pub kind: LayerKind,
+    pub path: String,
+    pub text: String,
+    pub photo: bool,
+    pub source_len: f64,
+    pub source_in: f64,
+    pub at: f64,
+    pub duration: f64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub opacity: f32,
+    pub animate: bool,
+    pub end_x: f32,
+    pub end_y: f32,
+    pub chroma_key: bool,
+    pub volume: f32,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub color: [u8; 3],
+}
+
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            kind: LayerKind::Visual, path: String::new(), text: "Your caption".into(),
+            photo: false, source_len: 0.0, source_in: 0.0, at: 0.0, duration: 5.0,
+            x: 0.65, y: 0.05, width: 0.30, opacity: 1.0, animate: false,
+            end_x: 0.10, end_y: 0.05, chroma_key: false, volume: 1.0,
+            fade_in: 0.0, fade_out: 0.0, color: [255, 255, 255],
+        }
+    }
+}
+
+impl Layer {
+    pub fn from_clip(clip: Clip, at: f64) -> Self {
+        let duration = (clip.end.min(clip.source_len) - clip.start).max(0.1);
+        Self { path: clip.path, photo: clip.photo, source_len: clip.source_len,
+            source_in: clip.start, at, duration, ..Self::default() }
+    }
+
+    pub fn caption(at: f64) -> Self {
+        Self { kind: LayerKind::Caption, at, duration: 3.0,
+            x: 0.05, y: 0.80, width: 0.90, ..Self::default() }
+    }
+
+    pub fn name(&self) -> String {
+        if self.kind == LayerKind::Caption {
+            return self.text.clone();
+        }
+        Path::new(&self.path).file_name().map_or("Untitled".into(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// Effective duration inside the main timeline and available source media.
+    pub fn visible_len(&self, total: f64) -> f64 {
+        let available = if self.kind == LayerKind::Caption || self.photo {
+            f64::INFINITY
+        } else {
+            (self.source_len - self.source_in).max(0.0)
+        };
+        self.duration.min((total - self.at).max(0.0)).min(available).max(0.0)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Project {
     pub clips: Vec<Clip>,
+    /// Independent layers; old project files deserialize with an empty list.
+    pub layers: Vec<Layer>,
     /// Everything imported, whether or not it is on the timeline.
     #[serde(default)]
     pub media: Vec<Clip>,
@@ -83,7 +162,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { clips: vec![], media: vec![], music: String::new(), music_volume: 0.35, width: 1920, height: 1080, fps: 30 }
+        Self { clips: vec![], layers: vec![], media: vec![], music: String::new(), music_volume: 0.35, width: 1920, height: 1080, fps: 30 }
     }
 }
 
@@ -164,6 +243,23 @@ pub fn probe(ffmpeg_path: &Path, file: &str) -> Result<Clip, String> {
     Ok(clip)
 }
 
+/// Import an audio-only file with the same FFmpeg dependency as video import.
+pub fn probe_audio(ffmpeg_path: &Path, file: &str, at: f64) -> Result<Layer, String> {
+    let out = ffmpeg::command(ffmpeg_path).args(["-hide_banner", "-i", file])
+        .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    if !text.lines().any(|l| l.trim_start().starts_with("Stream #") && l.contains("Audio:")) {
+        return Err("That file has no readable audio track".into());
+    }
+    let time = text.split("Duration: ").nth(1).and_then(|s| s.split(',').next()).ok_or("Unknown audio length")?;
+    let seconds = time.split(':').try_fold(0.0, |total, part| part.trim().parse::<f64>().map(|v| total * 60.0 + v))
+        .map_err(|_| "Unknown audio length")?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err("Unknown audio length".into());
+    }
+    Ok(Layer { kind: LayerKind::Audio, path: file.into(), at, source_len: seconds, duration: seconds, ..Layer::default() })
+}
+
 pub struct Graph {
     pub inputs: Vec<String>,
     pub filter: String,
@@ -187,7 +283,15 @@ fn effect(filter: usize) -> &'static str {
 
 /// The graph for the timeline from clip `first` to the end, ending in [v] and [a].
 /// `titles[i]` is a full-width picture of clip `i`'s title.
+#[cfg(test)]
 pub fn graph(p: &Project, first: usize, w: u32, h: u32, fps: u32, titles: &[Option<PathBuf>]) -> Graph {
+    graph_with_layers(p, first, w, h, fps, titles, &[])
+}
+
+pub fn graph_with_layers(p: &Project, first: usize, w: u32, h: u32, fps: u32,
+    titles: &[Option<PathBuf>], layer_titles: &[Option<PathBuf>]) -> Graph {
+    // Layer timing is absolute. Both preview and output render the same graph.
+    let first = if p.layers.is_empty() { first } else { 0 };
     let mut inputs: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     let mut count = 0;
@@ -230,7 +334,7 @@ pub fn graph(p: &Project, first: usize, w: u32, h: u32, fps: u32, titles: &[Opti
             v += &format!(",fade=t=out:st={:.3}:d={:.3}", (d - clip.fade_out).max(0.0), clip.fade_out.min(d));
         }
         // Hold the last frame if the file runs short, then cut to the exact length.
-        v += &format!(",tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.3},setpts=PTS-STARTPTS,format=yuv420p,settb=AVTB[v{i}]");
+        v += &format!(",tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.3},setpts=PTS-STARTPTS,format=yuv420p,fps={fps}[v{i}]");
         parts.push(v);
 
         let mut a = if clip.has_sound && !clip.muted {
@@ -260,25 +364,75 @@ pub fn graph(p: &Project, first: usize, w: u32, h: u32, fps: u32, titles: &[Opti
         }
         let over = p.overlap(i);
         if over > 0.01 {
-            parts.push(format!("[{video}][v{i}]xfade=transition=fade:duration={over:.3}:offset={:.3},settb=AVTB[jv{i}]", length - over));
+            parts.push(format!("[{video}][v{i}]xfade=transition=fade:duration={over:.3}:offset={:.3},fps={fps}[jv{i}]", length - over));
             parts.push(format!("[{audio}][a{i}]acrossfade=d={over:.3}[ja{i}]"));
         } else {
-            parts.push(format!("[{video}][v{i}]concat=n=2:v=1:a=0,fps={fps},settb=AVTB[jv{i}]"));
+            parts.push(format!("[{video}][v{i}]concat=n=2:v=1:a=0,fps={fps}[jv{i}]"));
             parts.push(format!("[{audio}][a{i}]concat=n=2:v=0:a=1[ja{i}]"));
         }
         (video, audio, length) = (format!("jv{i}"), format!("ja{i}"), length + d - over);
     }
+    // Compose in track order (later visual layers are drawn on top).
+    let mut mix_inputs = Vec::new();
+    for (i, layer) in p.layers.iter().enumerate() {
+        let d = layer.visible_len(length);
+        if d < 0.01 { continue; }
+        let at = layer.at.max(0.0);
+        let end = at + d;
+        if layer.kind == LayerKind::Audio {
+            let n = input(&["-ss", &format!("{:.3}", layer.source_in), "-t", &format!("{d:.3}"), "-i", &layer.path]);
+            let mut a = format!("[{n}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={:.3}", layer.volume);
+            let fi = layer.fade_in.min(d);
+            let fo = layer.fade_out.min(d);
+            if fi > 0.0 { a += &format!(",afade=t=in:st=0:d={fi:.3}"); }
+            if fo > 0.0 { a += &format!(",afade=t=out:st={:.3}:d={fo:.3}", d - fo); }
+            a += &format!(",atrim=duration={d:.3},adelay={}:all=1[la{i}]", (at*1000.0).round() as u64);
+            parts.push(a);
+            mix_inputs.push(format!("[la{i}]"));
+            continue;
+        }
+        let n = if layer.kind == LayerKind::Caption {
+            let Some(Some(path)) = layer_titles.get(i) else { continue };
+            input(&["-loop", "1", "-framerate", &fps.to_string(), "-t", &format!("{d:.3}"), "-i", &path.to_string_lossy()])
+        } else if layer.photo {
+            input(&["-loop", "1", "-framerate", &fps.to_string(), "-t", &format!("{d:.3}"), "-i", &layer.path])
+        } else {
+            input(&["-ss", &format!("{:.3}", layer.source_in), "-t", &format!("{d:.3}"), "-i", &layer.path])
+        };
+        let lw = (((w as f32 * layer.width.clamp(0.05, 1.0)) as u32) & !1).max(2);
+        let mut v = format!("[{n}:v]fps={fps},scale={lw}:-2,setsar=1,format=rgba");
+        if layer.kind == LayerKind::Visual && layer.chroma_key {
+            v += ",colorkey=0x00ff00:0.25:0.08";
+        }
+        v += &format!(",colorchannelmixer=aa={:.3},trim=duration={d:.3},setpts=PTS-STARTPTS+{at:.3}/TB[lv{i}]", layer.opacity.clamp(0.0,1.0));
+        parts.push(v);
+        let coordinate = |from: f32, to: f32, size: u32| {
+            let from = from.clamp(0.0, 1.0) * size as f32;
+            let to = to.clamp(0.0, 1.0) * size as f32;
+            if layer.animate {
+                format!("'{from:.3}+({to:.3}-{from:.3})*clip((t-{at:.3})/{d:.3},0,1)'")
+            } else { format!("{from:.3}") }
+        };
+        let x = coordinate(layer.x, layer.end_x, w);
+        let y = coordinate(layer.y, layer.end_y, h);
+        parts.push(format!("[{video}][lv{i}]overlay=x={x}:y={y}:eof_action=pass:repeatlast=0:enable='gte(t,{at:.3})*lt(t,{end:.3})'[lvo{i}]"));
+        video = format!("lvo{i}");
+    }
     parts.push(format!("[{video}]null[v]"));
-    if p.music.is_empty() {
-        parts.push(format!("[{audio}]anull[a]"));
-    } else {
+    if !p.music.is_empty() {
         let from = format!("{:.3}", p.begins(first));
         let m = input(&["-stream_loop", "-1", "-ss", &from, "-i", &p.music]);
         parts.push(format!(
             "[{m}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3},atrim=duration={length:.3},asetpts=PTS-STARTPTS[music]",
             p.music_volume
         ));
-        parts.push(format!("[{audio}][music]amix=inputs=2:duration=first:normalize=0[a]"));
+        mix_inputs.push("[music]".into());
+    }
+    if mix_inputs.is_empty() {
+        parts.push(format!("[{audio}]anull[a]"));
+    } else {
+        parts.push(format!("[{audio}]{}amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.95:level=false:latency=true[a]",
+            mix_inputs.join(""), mix_inputs.len() + 1));
     }
     Graph { inputs, filter: parts.join(";"), duration: length }
 }
@@ -302,7 +456,7 @@ pub fn still(path: &Path, g: &Graph, at: f64, w: u32, h: u32) -> Result<Vec<u8>,
     if out.stdout.len() == (w * h * 4) as usize {
         Ok(out.stdout)
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no picture").to_string())
+        Err({ let log = String::from_utf8_lossy(&out.stderr); if log.trim().is_empty() { "no picture".into() } else { log.trim().to_owned() } })
     }
 }
 
@@ -500,6 +654,95 @@ mod tests {
         assert_eq!(p.split(2.0), Some(1));
         assert_eq!((p.clips[0].end, p.clips[1].start), (4.0, 4.0));
         assert!((p.duration() - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_project_files_still_load() {
+        let old = r#"{"clips":[],"media":[],"music":"","width":1280,"height":720,"fps":30}"#;
+        let p: Project = serde_json::from_str(old).unwrap();
+        assert!(p.layers.is_empty());
+        assert_eq!(p.width, 1280);
+    }
+
+    #[test]
+    fn layer_duration_is_bounded_by_source_and_main_timeline() {
+        let layer = Layer { at: 4.0, duration: 9.0, source_in: 2.0, source_len: 5.0, ..Layer::default() };
+        assert_eq!(layer.visible_len(10.0), 3.0);
+        assert_eq!(layer.visible_len(5.0), 1.0);
+        assert_eq!(layer.visible_len(3.0), 0.0);
+    }
+
+    #[test]
+    fn exports_timed_layers_with_motion_key_and_audio() {
+        let ff = Path::new("ffmpeg");
+        let dir = std::env::temp_dir().join(format!("ember-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let (base, overlay, caption, tone) = (file("base.mp4"), file("green.png"), dir.join("caption.png"), file("tone.wav"));
+        run(&["-f", "lavfi", "-i", "color=c=blue:s=320x240:r=30:d=4", "-pix_fmt", "yuv420p", &base]);
+        run(&["-f", "lavfi", "-i", "color=c=lime:s=80x80,drawbox=x=0:y=0:w=40:h=80:color=red:t=fill", "-frames:v", "1", &overlay]);
+        run(&["-f", "lavfi", "-i", "color=c=white:s=160x20", "-frames:v", "1", &caption.to_string_lossy()]);
+        run(&["-f", "lavfi", "-i", "sine=f=600:d=2", &tone]);
+        let mut a = probe_audio(ff, &tone, 1.0).unwrap();
+        a.duration = 1.0;
+        a.fade_in = 0.1;
+        a.fade_out = 0.1;
+        let mut v = Layer::from_clip(probe(ff, &overlay).unwrap(), 1.0);
+        v.duration = 2.0;
+        v.x = 0.0;
+        v.y = 0.0;
+        v.width = 0.25;
+        v.animate = true;
+        v.end_x = 0.5;
+        v.end_y = 0.0;
+        v.chroma_key = true;
+        let mut c = Layer::caption(0.5);
+        c.duration = 1.0;
+        c.x = 0.1;
+        c.y = 0.8;
+        c.width = 0.5;
+        let p = Project { clips: vec![probe(ff, &base).unwrap()], layers: vec![v, a, c], width: 320, height: 240, ..Project::default() };
+        let titles = [None, None, Some(caption)];
+        let g = graph_with_layers(&p, 0, 320, 240, 30, &[], &titles);
+        assert_eq!(g.duration, 4.0);
+        let pixel = |frame: &[u8], x: usize, y: usize| {
+            let i = (y * 320 + x) * 4;
+            [frame[i], frame[i+1], frame[i+2]]
+        };
+        let before = still(ff, &g, 0.2, 320, 240).unwrap();
+        assert!(pixel(&before, 20, 20)[2] > 180);
+        let early = still(ff, &g, 1.2, 320, 240).unwrap();
+        assert!(pixel(&early, 32, 20)[0] > 180, "red overlay");
+        assert!(pixel(&early, 70, 20)[2] > 180, "green keyed out");
+        assert!(pixel(&early, 48, 200)[0] > 180, "caption");
+        let late = still(ff, &g, 2.5, 320, 240).unwrap();
+        assert!(pixel(&late, 140, 20)[0] > 180, "animated position");
+        assert!(pixel(&late, 32, 20)[2] > 180, "old position clear");
+        assert!(pixel(&late, 48, 200)[0] < 50, "caption ended");
+        let after = still(ff, &g, 3.5, 320, 240).unwrap();
+        assert!(pixel(&after, 140, 20)[2] > 180, "overlay ended");
+        let out = dir.join("out.mp4");
+        let export = Export::start(ff, g, "libx264", out.clone()).unwrap();
+        let began = Instant::now();
+        while export.result.lock().unwrap().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(60), "export timed out");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(*export.result.lock().unwrap(), Some(Ok(())));
+        let made = probe(ff, &out.to_string_lossy()).unwrap();
+        assert!(made.has_sound);
+        assert!((made.source_len - 4.0).abs() < 0.15);
+        let rms = |at: &str| {
+            let audio = ffmpeg::command(ff).args(["-v", "error", "-ss", at, "-i", &out.to_string_lossy(), "-t", "0.2", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"]).output().unwrap();
+            assert!(audio.status.success());
+            assert!(!audio.stdout.is_empty());
+            let squares: Vec<f64> = audio.stdout.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64).powi(2)).collect();
+            (squares.iter().sum::<f64>() / squares.len() as f64).sqrt()
+        };
+        assert!(rms("0.2") < 100.0, "silent before audio layer");
+        assert!(rms("1.4") > 500.0, "audible during audio layer");
+        assert!(rms("2.5") < 100.0, "silent after audio layer");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Renders every filter, a crossfade, speed changes, a photo, a title and music.

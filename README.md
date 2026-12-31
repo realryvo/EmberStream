@@ -77,8 +77,27 @@ The app opens on a choice: **Record or stream** or **Edit videos**.
 4. In **Project and music** choose the size (including vertical 9:16), frame rate and music.
 5. **Space** plays. **Ctrl+Z** and **Ctrl+Y** undo and redo. **Export** saves an MP4.
 
-The project is saved automatically. There is one video track: no layered tracks,
-keyframes or green screen yet.
+The project is saved automatically. Your primary video track keeps the original
+ripple-editing and crossfade workflow. The **0.10.0 Advanced Editor** also supports
+independent, overlapping layers on top of that track:
+
+- **+ Overlay** adds a video or image above the main track at the playhead (or
+  right-click an imported media item and choose **Add as overlay at playhead**).
+- **+ Audio** adds an independent audio track. Adjust its start, source trim,
+  duration, volume and fades in **Clip / Layer**. Multiple tracks are mixed together.
+- **+ Caption** adds timed text, with adjustable color, position, size and opacity.
+- Drag each layer along its lane to move it. Select a layer to edit, duplicate or
+  delete it. **Send back / Bring front** changes the stacking order of visual layers.
+- Overlays support picture-in-picture, opacity, green-screen removal and simple
+  position animation between start and end coordinates. Overlay videos are silent;
+  use an audio layer to include their sound.
+- Layers use absolute times and are clipped to the main video's duration. Add or
+  extend the main video if you need a longer timeline. Layer changes are saved with
+  the project and participate in undo/redo; previous project files still open.
+
+Preview and MP4 export share the same composition. For long projects with many
+layers, preview seeking may take longer because all layer timing is evaluated
+from the beginning of the timeline.
 
 ## Play a video file
 Choose **+ Add source > Video file** and pick a file (or drag one onto the window while
@@ -168,6 +187,15 @@ Start at 720p30. This version mixes video on the CPU, so 1080p60 needs a fast PC
 - Settings, typed stream keys and the Google secret are in
   `%APPDATA%\EmberStream\config.json` (plain text, so don't share that file). Sign-in
   tokens are in `accounts.dat`, encrypted for your Windows account.
+
+## What's new in 0.10.0 — Advanced Video Editor
+
+- Independent video/image overlay, audio and caption tracks.
+- Picture-in-picture, green screen, adjustable opacity, and start/end motion.
+- Timed audio fades and mixed audio tracks.
+- Improved timeline navigation and crossfade compatibility.
+- New automated FFmpeg tests verify layer timing, compositing, chroma key, motion,
+  export duration and audio timing.
 
 ## Build from source
 Install Rust from https://rustup.rs, then in this folder run `cargo build --release`.

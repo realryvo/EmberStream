@@ -1,6 +1,6 @@
 //! The start screen and the video editor.
 use super::*;
-use crate::project::{self, Clip, Export, Player, Project};
+use crate::project::{self, Clip, Export, Layer, LayerKind, Player, Project};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -22,6 +22,9 @@ pub struct Editor {
     undo: Vec<Project>,
     redo: Vec<Project>,
     selected: usize,
+    selected_layer: Option<usize>,
+    layer_import: Option<Receiver<Result<Layer, String>>>,
+    layer_drag: Option<usize>,
     time: f64,
     zoom: f32,
     player: Option<(Player, f64)>,
@@ -106,6 +109,9 @@ impl Editor {
             undo: vec![],
             redo: vec![],
             selected: 0,
+            selected_layer: None,
+            layer_import: None,
+            layer_drag: None,
             time: 0.0,
             zoom: 40.0,
             player: None,
@@ -145,43 +151,64 @@ impl Editor {
         self.importing = Some(rx);
     }
 
-    /// Pictures of the titles, made with our own text drawing so any path or text works.
-    fn title_pictures(&mut self, w: u32, h: u32) -> Vec<Option<PathBuf>> {
+    fn add_layer(&mut self, ffmpeg: &std::path::Path, kind: LayerKind, file: String) {
+        if self.project.clips.is_empty() || self.layer_import.is_some() {
+            return;
+        }
+        let at = self.time.clamp(0.0, (self.project.duration() - 0.1).max(0.0));
+        let (tx, rx) = channel();
+        let ffmpeg = ffmpeg.to_path_buf();
+        std::thread::spawn(move || {
+            let result = match kind {
+                LayerKind::Audio => project::probe_audio(&ffmpeg, &file, at),
+                _ => project::probe(&ffmpeg, &file).map(|c| Layer::from_clip(c, at)),
+            };
+            let _ = tx.send(result);
+        });
+        self.layer_import = Some(rx);
+    }
+
+    fn insert_layer(&mut self, mut layer: Layer) {
+        if self.project.clips.is_empty() { return; }
+        let total = self.project.duration();
+        layer.at = layer.at.clamp(0.0, (total - 0.1).max(0.0));
+        layer.duration = layer.visible_len(total);
+        self.project.layers.push(layer);
+        self.selected_layer = Some(self.project.layers.len() - 1);
+        self.player = None;
+    }
+
+    /// Pictures of titles and caption tracks; reused for playback and export.
+    fn title_pictures(&mut self, w: u32, h: u32) -> (Vec<Option<PathBuf>>, Vec<Option<PathBuf>>) {
         let Editor { project, titles, font, .. } = self;
-        project
-            .clips
-            .iter()
-            .map(|clip| {
-                let font = font.as_ref()?;
-                if clip.title.trim().is_empty() {
-                    return None;
-                }
-                let key = format!("{}|{:?}|{w}x{h}", clip.title, clip.title_color);
-                if let Some(path) = titles.get(&key) {
-                    return Some(path.clone());
-                }
-                let f = crate::video::render_text(font, &clip.title, clip.title_color, w, (h / 8).max(16));
-                let mut data = f.data.clone();
-                // BGRA to RGBA, with a soft dark outline so it reads on any picture.
-                for p in data.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                }
-                let shift = (f.h / 40).max(1);
-                for y in (shift..f.h).rev() {
-                    for x in (shift..f.w).rev() {
-                        let to = ((y * f.w + x) * 4) as usize;
-                        let from = (((y - shift) * f.w + x - shift) * 4 + 3) as usize;
-                        if data[to + 3] == 0 && f.data[from] > 0 {
-                            data[to..to + 4].copy_from_slice(&[0, 0, 0, f.data[from] / 4 * 3]);
-                        }
+        let mut render = |text: &str, color: [u8; 3]| {
+            let font = font.as_ref()?;
+            if text.trim().is_empty() { return None; }
+            let key = format!("{text}|{color:?}|{w}x{h}");
+            if let Some(path) = titles.get(&key) { return Some(path.clone()); }
+            let f = crate::video::render_text(font, text, color, w, (h / 8).max(16));
+            let mut data = f.data.clone();
+            for p in data.chunks_exact_mut(4) { p.swap(0, 2); }
+            let shift = (f.h / 40).max(1);
+            for y in (shift..f.h).rev() {
+                for x in (shift..f.w).rev() {
+                    let to = ((y * f.w + x) * 4) as usize;
+                    let from = (((y - shift) * f.w + x - shift) * 4 + 3) as usize;
+                    if data[to + 3] == 0 && f.data[from] > 0 {
+                        data[to..to + 4].copy_from_slice(&[0, 0, 0, f.data[from] / 4 * 3]);
                     }
                 }
-                let path = folder().join(format!("title-{}.png", titles.len()));
-                image::save_buffer(&path, &data, f.w, f.h, image::ExtendedColorType::Rgba8).ok()?;
-                titles.insert(key, path.clone());
-                Some(path)
-            })
-            .collect()
+            }
+            let path = folder().join(format!("title-{}.png", titles.len()));
+            image::save_buffer(&path, &data, f.w, f.h, image::ExtendedColorType::Rgba8).ok()?;
+            titles.insert(key, path.clone());
+            Some(path)
+        };
+        let clips = project.clips.iter().map(|clip| render(&clip.title, clip.title_color)).collect();
+        let layers = project.layers.iter().map(|layer| {
+            if layer.kind == LayerKind::Caption { render(&layer.text, layer.color) } else { None }
+        }).collect();
+        (clips, layers)
     }
 
     fn preview_size(&self) -> (u32, u32) {
@@ -192,10 +219,10 @@ impl Editor {
 
     fn graph_here(&mut self) -> (project::Graph, f64, u32, u32) {
         let (w, h) = self.preview_size();
-        let titles = self.title_pictures(w, h);
-        let first = self.project.clip_at(self.time);
+        let (titles, captions) = self.title_pictures(w, h);
+        let first = if self.project.layers.is_empty() { self.project.clip_at(self.time) } else { 0 };
         let into = (self.time - self.project.begins(first)).max(0.0);
-        (project::graph(&self.project, first, w, h, 30, &titles), into, w, h)
+        (project::graph_with_layers(&self.project, first, w, h, 30, &titles, &captions), into, w, h)
     }
 
     fn toggle_play(&mut self, ffmpeg: &std::path::Path) {
@@ -228,6 +255,24 @@ impl Editor {
     }
 
     fn update(&mut self, ctx: &egui::Context, ffmpeg: Option<&std::path::Path>) {
+        // Changes to a clip/layer apply equally to playback and export; rebuild the preview.
+        if self.player.is_some() && self.project != self.committed { self.pause(); }
+        if let Some(rx) = &self.layer_import {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.layer_import = None;
+                    match result {
+                        Ok(layer) => self.insert_layer(layer),
+                        Err(e) => self.message = e,
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.layer_import = None;
+                    self.message = "Layer import interrupted".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            }
+        }
         if let Some(rx) = &self.importing {
             loop {
                 match rx.try_recv() {
@@ -237,6 +282,7 @@ impl Editor {
                         }
                         self.project.clips.push(clip);
                         self.selected = self.project.clips.len() - 1;
+                        self.selected_layer = None;
                     }
                     Ok(Err(e)) => self.message = e,
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -253,6 +299,7 @@ impl Editor {
             self.thumbs.insert(key, tex);
         }
         self.selected = self.selected.min(self.project.clips.len().saturating_sub(1));
+        self.selected_layer = self.selected_layer.filter(|i| *i < self.project.layers.len());
 
         if let Some((player, from)) = &self.player {
             let at = from + player.elapsed(30);
@@ -311,11 +358,20 @@ impl Editor {
         let now = std::mem::replace(&mut self.project, state.clone());
         if back { self.redo.push(now) } else { self.undo.push(now) }
         self.committed = state;
+        self.selected_layer = None;
+        self.selected = self.selected.min(self.project.clips.len().saturating_sub(1));
         self.player = None;
         self.save();
     }
 
     fn delete(&mut self) {
+        if let Some(i) = self.selected_layer.take() {
+            if i < self.project.layers.len() {
+                self.project.layers.remove(i);
+                self.player = None;
+            }
+            return;
+        }
         if self.selected < self.project.clips.len() {
             self.player = None;
             self.project.clips.remove(self.selected);
@@ -324,6 +380,10 @@ impl Editor {
     }
 
     fn split(&mut self) {
+        if self.selected_layer.is_some() {
+            self.message = "Trim a layer using its Start, Source in and Duration controls".into();
+            return;
+        }
         match self.project.split(self.time) {
             Some(i) => self.selected = i,
             None => self.message = "Move the playhead inside a clip to split it".into(),
@@ -333,14 +393,16 @@ impl Editor {
     fn export_now(&mut self, ffmpeg: &std::path::Path, encoder: &str) {
         let Some(mut file) = pick_save("MP4 video", "mp4") else { return };
         file.set_extension("mp4");
-        if self.project.clips.iter().any(|c| std::path::Path::new(&c.path) == file) {
+        if self.project.clips.iter().any(|c| std::path::Path::new(&c.path) == file)
+            || self.project.layers.iter().any(|c| c.kind != LayerKind::Caption && std::path::Path::new(&c.path) == file)
+            || (!self.project.music.is_empty() && std::path::Path::new(&self.project.music) == file) {
             self.message = "Pick a different name: that file is used in the project".into();
             return;
         }
         self.player = None;
         let (w, h, fps) = (self.project.width, self.project.height, self.project.fps);
-        let titles = self.title_pictures(w, h);
-        let graph = project::graph(&self.project, 0, w, h, fps, &titles);
+        let (titles, captions) = self.title_pictures(w, h);
+        let graph = project::graph_with_layers(&self.project, 0, w, h, fps, &titles, &captions);
         match Export::start(ffmpeg, graph, encoder, file) {
             Ok(e) => {
                 self.export = Some(e);
@@ -416,6 +478,10 @@ impl Editor {
                     if ui.button("New").on_hover_text("Clear the timeline (Undo brings it back)").clicked() {
                         self.player = None;
                         self.project = Project::default();
+                        self.selected_layer = None;
+                        self.selected = 0;
+                        self.layer_import = None;
+                        self.importing = None;
                         self.time = 0.0;
                     }
                     if ui.button("Open…").clicked() {
@@ -423,6 +489,12 @@ impl Editor {
                         match file.and_then(|f| std::fs::read_to_string(f).ok()).map(|t| serde_json::from_str(&t)) {
                             Some(Ok(p)) => {
                                 self.project = p;
+                                self.pause();
+                                self.selected_layer = None;
+                                self.selected = 0;
+                                self.layer_import = None;
+                                self.importing = None;
+                                self.time = 0.0;
                                 list_media(&mut self.project);
                             }
                             Some(Err(_)) => self.message = "That is not a project file".into(),
@@ -493,7 +565,7 @@ impl Editor {
                 self.import(f, pick_files("Video and photos", &VIDEO_TYPES));
             }
         }
-        let (mut add, mut remove) = (None, None);
+        let (mut add, mut remove, mut layer) = (None, None, None);
         egui::ScrollArea::vertical().id_salt("media").auto_shrink([false, false]).show(ui, |ui| {
             if self.project.media.is_empty() {
                 theme::caption(ui, "Imported videos and photos are listed here. You can also drag files onto the window.", DIM);
@@ -519,6 +591,10 @@ impl Editor {
                     add = Some(clip);
                 }
                 response.context_menu(|ui| {
+                    if ui.add_enabled(!self.project.clips.is_empty(), egui::Button::new("Add as overlay at playhead")).clicked() {
+                        layer = Some(Layer::from_clip(self.project.media[i].clone(), self.time));
+                        ui.close_menu();
+                    }
                     if ui.button("Remove from media").clicked() {
                         remove = Some(i);
                         ui.close_menu();
@@ -529,10 +605,12 @@ impl Editor {
         if let Some(clip) = add {
             self.project.clips.push(clip);
             self.selected = self.project.clips.len() - 1;
+            self.selected_layer = None;
         }
         if let Some(i) = remove {
             self.project.media.remove(i);
         }
+        if let Some(layer) = layer { self.insert_layer(layer); }
     }
 
     fn viewer(&mut self, ui: &mut egui::Ui, ffmpeg: Option<&std::path::Path>) {
@@ -607,6 +685,10 @@ impl Editor {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().slider_width = 90.0;
+        if let Some(i) = self.selected_layer.filter(|i| *i < self.project.layers.len()) {
+            self.layer_inspector(ui, i);
+            return;
+        }
         if self.project.clips.is_empty() {
             theme::caption(ui, "Add a clip to the timeline to edit it.", DIM);
         }
@@ -663,6 +745,77 @@ impl Editor {
         }
     }
 
+    fn layer_inspector(&mut self, ui: &mut egui::Ui, i: usize) {
+        let total = self.project.duration();
+        let layer = &mut self.project.layers[i];
+        let label = match layer.kind {
+            LayerKind::Visual => "VIDEO / IMAGE OVERLAY",
+            LayerKind::Audio => "AUDIO LAYER",
+            LayerKind::Caption => "CAPTION",
+        };
+        theme::heading(ui, label);
+        ui.add(egui::Label::new(RichText::new(layer.name()).strong()).truncate());
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Start (s)");
+            changed |= ui.add(egui::DragValue::new(&mut layer.at).range(0.0..=total.max(0.0)).speed(0.05).max_decimals(2)).changed();
+            ui.label("Length (s)");
+            changed |= ui.add(egui::DragValue::new(&mut layer.duration).range(0.1..=total.max(0.1)).speed(0.05).max_decimals(2)).changed();
+        });
+        if layer.kind != LayerKind::Caption && !layer.photo {
+            ui.horizontal(|ui| {
+                ui.label("Source in (s)");
+                changed |= ui.add(egui::DragValue::new(&mut layer.source_in).range(0.0..=(layer.source_len - 0.1).max(0.0)).speed(0.05)).changed();
+            });
+        }
+        if changed { layer.duration = layer.visible_len(total).max(0.1); }
+        if layer.visible_len(total) < layer.duration - 0.01 {
+            theme::caption(ui, "Only the part inside the main timeline/source is rendered.", YELLOW);
+        }
+        ui.separator();
+        if layer.kind == LayerKind::Audio {
+            theme::heading(ui, "AUDIO");
+            ui.add(egui::Slider::new(&mut layer.volume, 0.0..=2.0).text("Volume"));
+            ui.add(egui::Slider::new(&mut layer.fade_in, 0.0..=5.0).text("Fade in (s)"));
+            ui.add(egui::Slider::new(&mut layer.fade_out, 0.0..=5.0).text("Fade out (s)"));
+        } else {
+            if layer.kind == LayerKind::Caption {
+                theme::heading(ui, "CAPTION TEXT");
+                ui.text_edit_singleline(&mut layer.text);
+                ui.color_edit_button_srgb(&mut layer.color);
+                ui.separator();
+            } else {
+                ui.checkbox(&mut layer.chroma_key, "Remove green screen");
+                theme::caption(ui, "Overlay video is silent. Add its audio separately if needed.", DIM);
+            }
+            theme::heading(ui, "POSITION & SIZE");
+            ui.add(egui::Slider::new(&mut layer.x, 0.0..=1.0).text("Left"));
+            ui.add(egui::Slider::new(&mut layer.y, 0.0..=1.0).text("Top"));
+            ui.add(egui::Slider::new(&mut layer.width, 0.05..=1.0).text("Width"));
+            ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("Opacity"));
+            ui.separator();
+            theme::heading(ui, "MOTION");
+            ui.checkbox(&mut layer.animate, "Animate position");
+            if layer.animate {
+                ui.add(egui::Slider::new(&mut layer.end_x, 0.0..=1.0).text("End left"));
+                ui.add(egui::Slider::new(&mut layer.end_y, 0.0..=1.0).text("End top"));
+                theme::caption(ui, "Moves from start to end position over the layer's visible duration.", DIM);
+            }
+        }
+        ui.separator();
+        let n = self.project.layers.len();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(i > 0, egui::Button::new("Send back")).clicked() {
+                self.project.layers.swap(i, i - 1);
+                self.selected_layer = Some(i - 1);
+            }
+            if ui.add_enabled(i + 1 < n, egui::Button::new("Bring front")).clicked() {
+                self.project.layers.swap(i, i + 1);
+                self.selected_layer = Some(i + 1);
+            }
+        });
+    }
+
     fn project_settings(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().slider_width = 90.0;
         let p = &mut self.project;
@@ -699,25 +852,49 @@ impl Editor {
 
     fn timeline(&mut self, ui: &mut egui::Ui, ffmpeg: Option<&std::path::Path>) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Split (S)").clicked() {
+            let ready = !self.project.clips.is_empty() && self.layer_import.is_none() && self.export.is_none();
+            if ui.add_enabled(ready && ffmpeg.is_some(), egui::Button::new("+ Overlay")).clicked() {
+                if let (Some(f), Some(file)) = (ffmpeg, pick_files("Video / image overlay", &VIDEO_TYPES).into_iter().next()) {
+                    self.add_layer(f, LayerKind::Visual, file);
+                }
+            }
+            if ui.add_enabled(ready && ffmpeg.is_some(), egui::Button::new("+ Audio")).clicked() {
+                if let (Some(f), Some(file)) = (ffmpeg, pick_files("Audio layer", &["mp3", "wav", "m4a", "aac", "ogg", "flac", "mp4", "mkv", "mov"]).into_iter().next()) {
+                    self.add_layer(f, LayerKind::Audio, file);
+                }
+            }
+            if ui.add_enabled(ready, egui::Button::new("+ Caption")).clicked() {
+                self.insert_layer(Layer::caption(self.time));
+            }
+            if self.layer_import.is_some() { ui.label("Importing layer…"); }
+            if self.project.clips.is_empty() { ui.label("Import a main video first"); }
+            ui.separator();
+            if ui.add_enabled(self.selected_layer.is_none(), egui::Button::new("Split (S)")).clicked() {
                 self.split();
             }
             let n = self.project.clips.len();
-            if ui.add_enabled(n > 0, egui::Button::new("Duplicate")).clicked() {
-                let copy = self.project.clips[self.selected].clone();
-                self.project.clips.insert(self.selected + 1, copy);
-                self.selected += 1;
-            }
-            if ui.add_enabled(n > 0, egui::Button::new("Delete")).clicked() {
-                self.delete();
-            }
-            if ui.add_enabled(self.selected > 0, egui::Button::new("Move left")).clicked() {
-                self.project.clips.swap(self.selected, self.selected - 1);
-                self.selected -= 1;
-            }
-            if ui.add_enabled(self.selected + 1 < n, egui::Button::new("Move right")).clicked() {
-                self.project.clips.swap(self.selected, self.selected + 1);
-                self.selected += 1;
+            if let Some(i) = self.selected_layer.filter(|i| *i < self.project.layers.len()) {
+                if ui.button("Duplicate").clicked() {
+                    let layer = self.project.layers[i].clone();
+                    self.project.layers.insert(i + 1, layer);
+                    self.selected_layer = Some(i + 1);
+                }
+                if ui.button("Delete").clicked() { self.delete(); }
+            } else {
+                if ui.add_enabled(n > 0, egui::Button::new("Duplicate")).clicked() {
+                    let copy = self.project.clips[self.selected].clone();
+                    self.project.clips.insert(self.selected + 1, copy);
+                    self.selected += 1;
+                }
+                if ui.add_enabled(n > 0, egui::Button::new("Delete")).clicked() { self.delete(); }
+                if ui.add_enabled(self.selected > 0 && n > 0, egui::Button::new("Move left")).clicked() {
+                    self.project.clips.swap(self.selected, self.selected - 1);
+                    self.selected -= 1;
+                }
+                if ui.add_enabled(self.selected + 1 < n, egui::Button::new("Move right")).clicked() {
+                    self.project.clips.swap(self.selected, self.selected + 1);
+                    self.selected += 1;
+                }
             }
             ui.separator();
             ui.label("Zoom");
@@ -725,8 +902,13 @@ impl Editor {
         });
         egui::ScrollArea::both().auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
             let zoom = self.zoom;
-            let width = (self.project.duration() as f32 * zoom + 200.0).max(ui.available_width());
-            let (area, _) = ui.allocate_exact_size(vec2(width, 154.0), Sense::hover());
+            let width = (self.project.duration() as f32 * zoom + 120.0).max(ui.available_width() - 94.0);
+            let (area, _) = ui.allocate_exact_size(vec2(width + 94.0, 154.0 + self.project.layers.len() as f32 * 35.0), Sense::hover());
+            let gutter = area.left();
+            let area = Rect::from_min_max(area.min + vec2(94.0, 0.0), area.max);
+            let label = |p: &egui::Painter, y: f32, text: &str| {
+                p.text(pos2(gutter + 4.0, y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(11.0), DIM);
+            };
             let ruler = Rect::from_min_size(area.min, vec2(width, 20.0));
             let seek = ui.interact(ruler, ui.id().with("ruler"), Sense::click_and_drag());
             if let Some(p) = seek.interact_pointer_pos() {
@@ -734,6 +916,9 @@ impl Editor {
                 self.time = ((p.x - area.left()) / zoom).max(0.0) as f64;
             }
             let painter = ui.painter().clone();
+            label(&painter, area.top() + 36.0, "TITLES");
+            label(&painter, area.top() + 86.0, "MAIN VIDEO");
+            label(&painter, area.top() + 138.0, "MUSIC");
             let step = [1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0].into_iter().find(|s| s * zoom >= 56.0).unwrap_or(600.0);
             let mut t = 0.0;
             while t * zoom < width {
@@ -755,6 +940,7 @@ impl Editor {
                 }
                 if response.clicked() || response.drag_started() {
                     self.selected = i;
+                    self.selected_layer = None;
                     self.player = None;
                 }
                 if response.drag_started() {
@@ -762,7 +948,7 @@ impl Editor {
                     let origin = ui.input(|input| input.pointer.press_origin());
                     self.dragging = origin.map(|p| (i, near(p)));
                 }
-                let selected = self.selected == i;
+                let selected = self.selected_layer.is_none() && self.selected == i;
                 painter.rect(r, 8, if selected { Color32::from_rgb(70, 52, 52) } else { Color32::from_rgb(39, 54, 79) },
                     Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { ACCENT } else { white(40) }), StrokeKind::Inside);
                 let inside = painter.with_clip_rect(r.shrink(3.0).intersect(ui.clip_rect()));
@@ -778,6 +964,7 @@ impl Editor {
                     painter.with_clip_rect(row.shrink(3.0).intersect(ui.clip_rect())).text(row.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &clip.title, egui::FontId::proportional(11.5), TEXT);
                     if ui.interact(row, ui.id().with(("title", i)), Sense::click()).clicked() {
                         self.selected = i;
+                        self.selected_layer = None;
                     }
                 }
                 inside.text(r.left_bottom() + vec2(5.0, -3.0), egui::Align2::LEFT_BOTTOM, clip.name(), egui::FontId::proportional(11.0), Color32::WHITE);
@@ -813,6 +1000,39 @@ impl Editor {
                 painter.rect_filled(row, 5, Color32::from_rgb(35, 64, 47));
                 let name = std::path::Path::new(&self.project.music).file_name().map_or_else(|| self.project.music.clone(), |n| n.to_string_lossy().into_owned());
                 painter.with_clip_rect(row.shrink(3.0).intersect(ui.clip_rect())).text(row.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(11.5), TEXT);
+            }
+            // Independent lanes are drawn in stacking order, each at its absolute time.
+            let total = self.project.duration();
+            for i in 0..self.project.layers.len() {
+                let layer = &mut self.project.layers[i];
+                let y = area.top() + 154.0 + i as f32 * 35.0;
+                let (name, color) = match layer.kind {
+                    LayerKind::Visual => ("OVERLAY", Color32::from_rgb(61, 53, 108)),
+                    LayerKind::Audio => ("AUDIO", Color32::from_rgb(32, 82, 65)),
+                    LayerKind::Caption => ("CAPTION", Color32::from_rgb(104, 76, 36)),
+                };
+                label(&painter, y + 16.0, name);
+                let len = layer.visible_len(total);
+                let r = Rect::from_min_size(pos2(area.left() + layer.at as f32 * zoom, y + 2.0), vec2((len as f32 * zoom - 2.0).max(6.0), 29.0));
+                let response = ui.interact(r, ui.id().with(("layer", i)), Sense::click_and_drag());
+                if response.clicked() || response.drag_started() {
+                    self.selected_layer = Some(i);
+                    self.player = None;
+                }
+                if response.drag_started() {
+                    self.layer_drag = Some(i);
+                }
+                if self.layer_drag == Some(i) {
+                    if response.dragged() || response.drag_stopped() {
+                        layer.at = (layer.at + response.drag_delta().x as f64 / zoom as f64).clamp(0.0, (total - 0.1).max(0.0));
+                    }
+                    if response.drag_stopped() { self.layer_drag = None; }
+                }
+                let selected = self.selected_layer == Some(i);
+                painter.rect(r, 5, color, Stroke::new(if selected { 2.0_f32 } else { 1.0 }, if selected { ACCENT } else { white(40) }), StrokeKind::Inside);
+                painter.with_clip_rect(r.shrink(3.0).intersect(ui.clip_rect())).text(r.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER,
+                    layer.name(), egui::FontId::proportional(11.0), TEXT);
+                response.on_hover_text(format!("{} • {} — {}. Drag to move; select to trim.", name, clock(layer.at), clock(layer.at + len)));
             }
             let x = area.left() + self.time as f32 * zoom;
             painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(2.0_f32, RED));
@@ -1000,6 +1220,6 @@ const EDIT_PANELS: [panels::Spec; 5] = [
     panels::Spec { id: "media", title: "Media", at: [0.0, 0.0, 0.2, 0.4], open: true },
     panels::Spec { id: "project", title: "Project and music", at: [0.0, 0.4, 0.2, 0.22], open: true },
     panels::Spec { id: "preview", title: "Preview", at: [0.2, 0.0, 0.55, 0.62], open: true },
-    panels::Spec { id: "clip", title: "Clip", at: [0.75, 0.0, 0.25, 0.62], open: true },
+    panels::Spec { id: "clip", title: "Clip / Layer", at: [0.75, 0.0, 0.25, 0.62], open: true },
     panels::Spec { id: "timeline", title: "Timeline", at: [0.0, 0.62, 1.0, 0.38], open: true },
 ];
