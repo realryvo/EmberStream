@@ -262,3 +262,9 @@ revocation. Deploy it behind public HTTPS before connecting it in **Sharing sett
 Discord can display compatible direct MP4 links inline depending on its media proxy,
 client and limits; playback in a browser is also supported. No public server is
 configured by default, and the upload token is encrypted by Windows DPAPI when saved.
+
+### Branded Windows setup
+
+The setup EXE uses the studio's charcoal and ember theme, animated welcome and completion screens, an original ambient soundtrack (music can be muted), install location and an optional desktop shortcut. Setup runs the existing per-user NSIS engine silently and verifies the installed EXE against the build checksum before displaying success. No network connection is required to install. The uninstall entry and Start menu shortcut remain available. Close active recordings before updating.
+
+To build the installer locally on Windows, build `cargo build --release --bin emberstream`, generate `EmberStream.exe.sha256`, and run `makensis` using `installer/EmberStream.nsi` with `VERSION`, `EXE`, and `OUT` (the output is the internal `EmberStream-install.exe`). Set `EMBERSTREAM_SETUP_PAYLOAD` to that engine's absolute path and `EMBERSTREAM_APP_SHA256` to the application SHA-256. Run `cargo build --release --bin emberstream-setup --features installer-ui` and rename the output to `EmberStream-Setup.exe`. The release workflow automates this and creates an unpublished draft. A setup build without the payload can preview the interface but cannot install.

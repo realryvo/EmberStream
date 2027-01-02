@@ -1,4 +1,4 @@
-# Publishes the version in Cargo.toml. Start it from the Actions tab
+# Builds a draft release for the version in Cargo.toml. Start it from the Actions tab
 # ("Run workflow"), or push a matching tag such as v0.5.0.
 name: release
 on:
@@ -21,8 +21,8 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - run: cargo test --release
-      - run: cargo build --release
-      - name: Publish
+      - run: cargo build --release --bin emberstream
+      - name: Package draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -30,5 +30,10 @@ jobs:
           cp target/release/emberstream.exe EmberStream.exe
           sha256sum EmberStream.exe > EmberStream.exe.sha256
           makensis="/c/Program Files (x86)/NSIS/makensis.exe"
-          MSYS_NO_PATHCONV=1 "$makensis" "-DVERSION=${VERSION#v}" "-DEXE=$(cygpath -w "$PWD/EmberStream.exe")" "-DOUT=$(cygpath -w "$PWD/EmberStream-Setup.exe")" installer/EmberStream.nsi
-          gh release create "$VERSION" EmberStream-Setup.exe EmberStream.exe EmberStream.exe.sha256 --target "$GITHUB_SHA" --title "EmberStream $VERSION" --generate-notes
+          MSYS_NO_PATHCONV=1 "$makensis" "-DVERSION=${VERSION#v}" "-DEXE=$(cygpath -w "$PWD/EmberStream.exe")" "-DOUT=$(cygpath -w "$PWD/EmberStream-install.exe")" installer/EmberStream.nsi
+          export EMBERSTREAM_SETUP_PAYLOAD="$(cygpath -w "$PWD/EmberStream-install.exe")"
+          export EMBERSTREAM_APP_SHA256="$(cut -d' ' -f1 EmberStream.exe.sha256)"
+          cargo test --release --bin emberstream-setup --features installer-ui
+          cargo build --release --bin emberstream-setup --features installer-ui
+          cp target/release/emberstream-setup.exe EmberStream-Setup.exe
+          gh release create "$VERSION" EmberStream-Setup.exe EmberStream.exe EmberStream.exe.sha256 --target "$GITHUB_SHA" --title "EmberStream $VERSION" --generate-notes --draft
